@@ -27,7 +27,10 @@ public:
     void stop();
     void configure(std::string model_path, bool prefer_cuda, ModelRuntimeConfig config);
     bool submit_frame(std::vector<float> rgb_chw, int width, int height, float downsample_ratio);
-    bool latest_matte(RvmFrameResult &result) const;
+    bool submit_frame_fp16(std::vector<uint16_t> rgb_chw_fp16, int width, int height, float downsample_ratio);
+    bool submit_bgr3(std::vector<uint8_t> packed_bgr, int width, int height, float downsample_ratio);
+    bool latest_matte(MatteFrameResult &result) const;
+    bool latest_matte_u8(int &width, int &height, std::vector<uint8_t> &alpha) const;
     uint64_t latest_matte_sequence() const;
 
     [[nodiscard]] std::string status() const;
@@ -40,7 +43,9 @@ private:
     void run();
 
     OnnxBackend backend_;
-    RvmModelAdapter adapter_;
+    RvmModelAdapter rvm_adapter_;
+    FcnModelAdapter fcn_adapter_;
+    MaskRcnnModelAdapter maskrcnn_adapter_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     std::thread thread_;
@@ -48,7 +53,14 @@ private:
     std::string status_;
     ModelRuntimeConfig config_;
     std::vector<float> pending_rgb_chw_;
-    RvmFrameResult latest_matte_;
+    std::vector<uint16_t> pending_rgb_fp16_;
+    std::vector<uint8_t> pending_bgr3_;
+    bool pending_is_fp16_ = false;
+    bool pending_is_bgr3_ = false;
+    MatteFrameResult latest_matte_;
+    std::vector<uint8_t> latest_matte_u8_;
+    int matte_u8_width_ = 0;
+    int matte_u8_height_ = 0;
     uint64_t latest_matte_sequence_ = 0;
     int pending_width_ = 0;
     int pending_height_ = 0;

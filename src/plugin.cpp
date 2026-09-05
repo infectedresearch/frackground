@@ -6,6 +6,7 @@
 #include <obs-module.h>
 
 #include "inference_worker.hpp"
+#include "fp16_convert.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -43,7 +44,7 @@ struct FrackgroundFilter {
     bool stage_valid[2] = {false, false};
     float test_matte_strength = 0.0f;
     float foreground_protection = 0.75f;
-    float edge_softness = 0.35f;
+    float edge_softness = 0.5f;
     float temporal_smoothing = 0.13f;
     bool prefer_cuda = true;
     bool debug_view = false;
@@ -70,6 +71,14 @@ static const char *filter_name(void *)
     return obs_module_text("FrackgroundFilter");
 }
 
+static std::string module_file_string(const char *file_name)
+{
+    char *path = obs_module_file(file_name);
+    std::string result = path ? path : "";
+    bfree(path);
+    return result;
+}
+
 static void load_effect(FrackgroundFilter *filter)
 {
     char *effect_path = obs_module_file(kEffectFile);
@@ -92,22 +101,28 @@ static void load_effect(FrackgroundFilter *filter)
 static void filter_update(void *data, obs_data_t *settings)
 {
     auto *filter = static_cast<FrackgroundFilter *>(data);
-    filter->test_matte_strength = static_cast<float>(obs_data_get_double(settings, "test_matte_strength"));
-    filter->foreground_protection = static_cast<float>(obs_data_get_double(settings, "foreground_protection"));
+    filter->test_matte_strength = 0.0f;
+    filter->foreground_protection = 0.0f;
     filter->edge_softness = static_cast<float>(obs_data_get_double(settings, "edge_softness"));
-    filter->temporal_smoothing = static_cast<float>(obs_data_get_double(settings, "temporal_smoothing"));
-    filter->model_path = obs_data_get_string(settings, "model_path");
-    const std::string quality_mode = obs_data_get_string(settings, "quality_mode");
-    if (quality_mode == "performance")
-        filter->model_config.quality_mode = QualityMode::Performance;
-    else if (quality_mode == "quality")
-        filter->model_config.quality_mode = QualityMode::Quality;
-    else
-        filter->model_config.quality_mode = QualityMode::Balanced;
-    filter->model_config.inference_width = static_cast<int>(obs_data_get_int(settings, "inference_width"));
-    filter->model_config.inference_height = static_cast<int>(obs_data_get_int(settings, "inference_height"));
+    const std::string subject = obs_data_get_string(settings, "subject");
+    const bool dog_mode = subject == "dog";
+
+    filter->model_config.model_type = dog_mode ? ModelType::MaskRcnn : ModelType::Rvm;
+    filter->model_path = module_file_string(dog_mode ? "MaskRCNN-12-int8.onnx" : "rvm_mobilenetv3_fp16.onnx");
+    // RVM runs on the near-full-resolution frame; its downsample_ratio keeps the
+    // encoder cheap while the guided upsampler emits a full-res matte.
+    filter->model_config.quality_mode = QualityMode::Quality;
+    filter->model_config.inference_width = dog_mode ? 960 : 1280;
+    filter->model_config.inference_height = dog_mode ? 640 : 720;
+    // Motion-adaptive: high weight on static pixels (hair shimmer), near-zero on
+    // moving pixels so head turns don't trail.
+    filter->temporal_smoothing = dog_mode ? 0.02f : 0.7f;
     filter->model_config.temporal_smoothing = filter->temporal_smoothing;
-    filter->prefer_cuda = obs_data_get_bool(settings, "prefer_cuda");
+    filter->model_config.maskrcnn_target_class = 17;
+    filter->model_config.maskrcnn_score_threshold = 0.5f;
+    filter->model_config.maskrcnn_mask_threshold = 0.35f;
+    filter->model_config.maskrcnn_expand_pixels = 2;
+    filter->prefer_cuda = true;
     filter->debug_view = obs_data_get_bool(settings, "debug_view");
     filter->logged_model_ready = false;
     filter->logged_first_submit = false;
@@ -127,12 +142,8 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->submit_log_count = 0;
     filter->filter_video_log_count = 0;
 
-    filter->test_matte_strength = std::clamp(filter->test_matte_strength, 0.0f, 1.0f);
-    filter->foreground_protection = std::clamp(filter->foreground_protection, 0.0f, 1.0f);
     filter->edge_softness = std::clamp(filter->edge_softness, 0.0f, 1.0f);
     filter->temporal_smoothing = std::clamp(filter->temporal_smoothing, 0.0f, 1.0f);
-    filter->model_config.inference_width = std::clamp(filter->model_config.inference_width, 256, 1920);
-    filter->model_config.inference_height = std::clamp(filter->model_config.inference_height, 256, 1080);
 
     if (filter->inference_worker)
         filter->inference_worker->configure(filter->model_path, filter->prefer_cuda, filter->model_config);
@@ -144,9 +155,9 @@ static void filter_update(void *data, obs_data_t *settings)
 static bool frame_format_supported(enum video_format format)
 {
     return format == VIDEO_FORMAT_RGBA || format == VIDEO_FORMAT_BGRA || format == VIDEO_FORMAT_BGRX ||
-           format == VIDEO_FORMAT_NV12 || format == VIDEO_FORMAT_I420 || format == VIDEO_FORMAT_I40A ||
-           format == VIDEO_FORMAT_I422 || format == VIDEO_FORMAT_YUY2 || format == VIDEO_FORMAT_UYVY ||
-           format == VIDEO_FORMAT_YVYU;
+           format == VIDEO_FORMAT_BGR3 || format == VIDEO_FORMAT_NV12 || format == VIDEO_FORMAT_I420 ||
+           format == VIDEO_FORMAT_I40A || format == VIDEO_FORMAT_I422 || format == VIDEO_FORMAT_YUY2 ||
+           format == VIDEO_FORMAT_UYVY || format == VIDEO_FORMAT_YVYU;
 }
 
 static bool frame_planes_available(const obs_source_frame *frame)
@@ -244,6 +255,14 @@ static void sample_packed_rgb(const obs_source_frame *frame, int sx, int sy, flo
     }
 }
 
+static void sample_packed_bgr3(const obs_source_frame *frame, int sx, int sy, float &r, float &g, float &b)
+{
+    const auto *pixel = frame->data[0] + static_cast<size_t>(sy) * frame->linesize[0] + static_cast<size_t>(sx) * 3;
+    b = static_cast<float>(pixel[0]) / 255.0f;
+    g = static_cast<float>(pixel[1]) / 255.0f;
+    r = static_cast<float>(pixel[2]) / 255.0f;
+}
+
 static void sample_nv12(const obs_source_frame *frame, int sx, int sy, float &r, float &g, float &b)
 {
     const auto *y_plane = frame->data[0];
@@ -307,6 +326,9 @@ static void sample_frame_rgb(const obs_source_frame *frame, int sx, int sy, floa
     case VIDEO_FORMAT_BGRX:
         sample_packed_rgb(frame, sx, sy, r, g, b);
         break;
+    case VIDEO_FORMAT_BGR3:
+        sample_packed_bgr3(frame, sx, sy, r, g, b);
+        break;
     case VIDEO_FORMAT_NV12:
         sample_nv12(frame, sx, sy, r, g, b);
         break;
@@ -334,6 +356,30 @@ static std::vector<float> convert_frame_to_rgb_chw(const obs_source_frame *frame
     const float scale_x = static_cast<float>(frame->width) / static_cast<float>(output_width);
     const float scale_y = static_cast<float>(frame->height) / static_cast<float>(output_height);
     const size_t plane_size = static_cast<size_t>(output_width * output_height);
+
+    // Fast path for the common full-resolution packed BGR case: no scaling
+    // arithmetic, no per-pixel format dispatch.
+    if (frame->format == VIDEO_FORMAT_BGR3 && output_width == static_cast<int>(frame->width) &&
+        output_height == static_cast<int>(frame->height)) {
+        constexpr float inv255 = 1.0f / 255.0f;
+        float *r_plane = rgb.data();
+        float *g_plane = rgb.data() + plane_size;
+        float *b_plane = rgb.data() + plane_size * 2;
+
+        for (int y = 0; y < output_height; ++y) {
+            const uint8_t *row = frame->data[0] + static_cast<size_t>(y) * frame->linesize[0];
+            const size_t dst_row = static_cast<size_t>(y) * static_cast<size_t>(output_width);
+
+            for (int x = 0; x < output_width; ++x) {
+                const uint8_t *pixel = row + static_cast<size_t>(x) * 3;
+                b_plane[dst_row + x] = static_cast<float>(pixel[0]) * inv255;
+                g_plane[dst_row + x] = static_cast<float>(pixel[1]) * inv255;
+                r_plane[dst_row + x] = static_cast<float>(pixel[2]) * inv255;
+            }
+        }
+
+        return rgb;
+    }
 
     for (int y = 0; y < output_height; ++y) {
         const int sy = std::min(static_cast<int>(std::floor((static_cast<float>(y) + 0.5f) * scale_y)),
@@ -423,9 +469,21 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
     if (output_width <= 0 || output_height <= 0)
         return frame;
 
-    auto rgb = convert_frame_to_rgb_chw(frame, output_width, output_height);
-    const float downsample_ratio = rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width, output_height);
-    if (filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height, downsample_ratio)) {
+    const float downsample_ratio = filter->model_config.model_type == ModelType::Rvm
+                                       ? rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width, output_height)
+                                       : 1.0f;
+    bool submitted = false;
+    if (filter->model_config.model_type == ModelType::Rvm && frame->format == VIDEO_FORMAT_BGR3) {
+        std::vector<uint8_t> packed(static_cast<size_t>(3 * output_width * output_height));
+        downsample_bgr3_packed(frame->data[0], frame->linesize[0], static_cast<int>(frame->width),
+                               static_cast<int>(frame->height), packed.data(), output_width, output_height);
+        submitted = filter->inference_worker->submit_bgr3(std::move(packed), output_width, output_height,
+                                                          downsample_ratio);
+    } else {
+        auto rgb = convert_frame_to_rgb_chw(frame, output_width, output_height);
+        submitted = filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height, downsample_ratio);
+    }
+    if (submitted) {
         if (!filter->logged_first_submit) {
             blog(LOG_INFO, "[frackground] Submitted raw frame for inference: %ux%u -> %dx%d", frame->width,
                  frame->height, output_width, output_height);
@@ -433,8 +491,8 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
         }
         filter->raw_frame_grace = 120;
     } else if (!filter->logged_submit_dropped) {
-        blog(LOG_WARNING, "[frackground] Raw frame submission dropped: model_loaded=%s size=%zu expected=%zu",
-             filter->inference_worker->model_loaded() ? "yes" : "no", rgb.size(),
+        blog(LOG_WARNING, "[frackground] Raw frame submission dropped: model_loaded=%s expected=%zu",
+             filter->inference_worker->model_loaded() ? "yes" : "no",
              static_cast<size_t>(3 * output_width * output_height));
         filter->logged_submit_dropped = true;
     }
@@ -459,9 +517,23 @@ static void submit_source_frame_for_inference(FrackgroundFilter *filter, obs_sou
     if (frame_format_supported(frame->format) && frame_planes_available(frame)) {
         const auto [output_width, output_height] = inference_size_for(frame, filter->model_config);
         if (output_width > 0 && output_height > 0) {
-            auto rgb = convert_frame_to_rgb_chw(frame, output_width, output_height);
-            const float downsample_ratio = rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width, output_height);
-            if (filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height, downsample_ratio)) {
+            const float downsample_ratio = filter->model_config.model_type == ModelType::Rvm
+                                               ? rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width,
+                                                                         output_height)
+                                               : 1.0f;
+            bool submitted = false;
+            if (filter->model_config.model_type == ModelType::Rvm && frame->format == VIDEO_FORMAT_BGR3 &&
+                output_width == static_cast<int>(frame->width) && output_height == static_cast<int>(frame->height)) {
+                std::vector<uint16_t> fp16(static_cast<size_t>(3 * output_width * output_height));
+                convert_bgr3_to_fp16_chw(frame->data[0], frame->linesize[0], output_width, output_height, fp16.data());
+                submitted = filter->inference_worker->submit_frame_fp16(std::move(fp16), output_width, output_height,
+                                                                        downsample_ratio);
+            } else {
+                auto rgb = convert_frame_to_rgb_chw(frame, output_width, output_height);
+                submitted = filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height,
+                                                                   downsample_ratio);
+            }
+            if (submitted) {
                 if (!filter->logged_first_submit) {
                     blog(LOG_INFO, "[frackground] Submitted source frame for inference: %ux%u -> %dx%d", frame->width,
                          frame->height, output_width, output_height);
@@ -481,30 +553,29 @@ static void submit_source_frame_for_inference(FrackgroundFilter *filter, obs_sou
 
 static void update_matte_texture(FrackgroundFilter *filter)
 {
-    RvmFrameResult matte;
-    if (!filter->inference_worker || !filter->inference_worker->latest_matte(matte)) {
-        if (filter->inference_worker && filter->inference_worker->model_loaded() && !filter->logged_no_latest_matte) {
+    if (!filter->inference_worker)
+        return;
+
+    const uint64_t matte_sequence = filter->inference_worker->latest_matte_sequence();
+    if (matte_sequence == 0 || matte_sequence == filter->last_uploaded_matte_sequence)
+        return;
+
+    int matte_width = 0;
+    int matte_height = 0;
+    if (!filter->inference_worker->latest_matte_u8(matte_width, matte_height, filter->matte_upload)) {
+        if (filter->inference_worker->model_loaded() && !filter->logged_no_latest_matte) {
             blog(LOG_INFO, "[frackground] No latest matte available on render thread yet");
             filter->logged_no_latest_matte = true;
         }
         return;
     }
 
-    const uint64_t matte_sequence = filter->inference_worker->latest_matte_sequence();
-    if (matte_sequence != 0 && matte_sequence == filter->last_uploaded_matte_sequence)
+    if (matte_width <= 0 || matte_height <= 0 ||
+        filter->matte_upload.size() != static_cast<size_t>(matte_width) * static_cast<size_t>(matte_height))
         return;
 
-    if (matte.width <= 0 || matte.height <= 0 || matte.alpha.empty())
-        return;
-
-    const uint32_t width = static_cast<uint32_t>(matte.width);
-    const uint32_t height = static_cast<uint32_t>(matte.height);
-    filter->matte_upload.resize(static_cast<size_t>(width * height));
-
-    for (size_t i = 0; i < filter->matte_upload.size(); ++i) {
-        const float protected_alpha = std::clamp(matte.alpha[i] + filter->foreground_protection * 0.05f, 0.0f, 1.0f);
-        filter->matte_upload[i] = static_cast<uint8_t>(std::lround(protected_alpha * 255.0f));
-    }
+    const uint32_t width = static_cast<uint32_t>(matte_width);
+    const uint32_t height = static_cast<uint32_t>(matte_height);
 
     if (!filter->matte_texture || filter->matte_width != width || filter->matte_height != height) {
         if (filter->matte_texture)
@@ -603,7 +674,10 @@ static void submit_staged_texture_frame(FrackgroundFilter *filter, uint32_t widt
     if (output_width > 0 && output_height > 0) {
         auto rgb = convert_rgba_texture_data_to_rgb_chw(data, linesize, static_cast<int>(width), static_cast<int>(height),
                                                         output_width, output_height);
-        const float downsample_ratio = rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width, output_height);
+        const float downsample_ratio = filter->model_config.model_type == ModelType::Rvm
+                                           ? rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width,
+                                                                     output_height)
+                                           : 1.0f;
         if (filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height, downsample_ratio) &&
             !filter->logged_first_submit) {
             blog(LOG_INFO, "[frackground] Submitted rendered texture for inference: %ux%u -> %dx%d", width, height,
@@ -700,45 +774,22 @@ static void filter_destroy(void *data)
 
 static void filter_defaults(obs_data_t *settings)
 {
-    char *default_model_path = obs_module_file("rvm_mobilenetv3_fp16.onnx");
-
-    obs_data_set_default_double(settings, "test_matte_strength", 0.24);
-    obs_data_set_default_double(settings, "foreground_protection", 0.0);
-    obs_data_set_default_double(settings, "edge_softness", 0.35);
-    obs_data_set_default_double(settings, "temporal_smoothing", 0.13);
-    obs_data_set_default_string(settings, "model_path", default_model_path ? default_model_path : "");
-    obs_data_set_default_string(settings, "quality_mode", "balanced");
-    obs_data_set_default_int(settings, "inference_width", 512);
-    obs_data_set_default_int(settings, "inference_height", 512);
-    obs_data_set_default_bool(settings, "prefer_cuda", true);
+    obs_data_set_default_string(settings, "subject", "human");
+    obs_data_set_default_double(settings, "edge_softness", 0.5);
     obs_data_set_default_bool(settings, "debug_view", false);
     obs_data_set_default_string(settings, "runtime_status", "No model selected");
-
-    bfree(default_model_path);
 }
 
 static obs_properties_t *filter_properties(void *)
 {
     obs_properties_t *props = obs_properties_create();
 
-    obs_properties_add_float_slider(props, "test_matte_strength", obs_module_text("TestMatte"), 0.0, 1.0,
-                                    0.01);
-    obs_properties_add_float_slider(props, "foreground_protection", obs_module_text("ForegroundProtection"),
-                                    0.0, 1.0, 0.01);
-    obs_properties_add_float_slider(props, "edge_softness", obs_module_text("EdgeSoftness"), 0.0, 1.0,
-                                    0.01);
-    obs_properties_add_float_slider(props, "temporal_smoothing", obs_module_text("TemporalSmoothing"), 0.0,
-                                    1.0, 0.01);
-    obs_properties_add_path(props, "model_path", obs_module_text("ModelPath"), OBS_PATH_FILE,
-                            "ONNX models (*.onnx)", nullptr);
-    obs_property_t *quality = obs_properties_add_list(props, "quality_mode", obs_module_text("QualityMode"),
+    obs_property_t *subject = obs_properties_add_list(props, "subject", obs_module_text("Subject"),
                                                       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-    obs_property_list_add_string(quality, obs_module_text("QualityPerformance"), "performance");
-    obs_property_list_add_string(quality, obs_module_text("QualityBalanced"), "balanced");
-    obs_property_list_add_string(quality, obs_module_text("QualityQuality"), "quality");
-    obs_properties_add_int(props, "inference_width", obs_module_text("InferenceWidth"), 256, 1920, 32);
-    obs_properties_add_int(props, "inference_height", obs_module_text("InferenceHeight"), 256, 1080, 32);
-    obs_properties_add_bool(props, "prefer_cuda", obs_module_text("PreferCuda"));
+    obs_property_list_add_string(subject, obs_module_text("SubjectHuman"), "human");
+    obs_property_list_add_string(subject, obs_module_text("SubjectDog"), "dog");
+    obs_properties_add_float_slider(props, "edge_softness", obs_module_text("EdgeSoftness"), 0.0, 1.0,
+                                     0.01);
     obs_properties_add_text(props, "runtime_status", obs_module_text("Status"), OBS_TEXT_INFO);
     obs_properties_add_bool(props, "debug_view", obs_module_text("DebugView"));
 

@@ -2,7 +2,7 @@
 
 Frackground is a Linux-first OBS Studio filter plugin for high-quality background removal, auto greenscreen, and transparent background output.
 
-It uses ONNX Runtime with an RVM-style video matting model to produce a soft alpha matte instead of a hard binary mask. The current release focuses on OBS Studio on Linux, CUDA acceleration when available, and graceful CPU fallback for testing.
+It uses ONNX Runtime with an RVM-style video matting model for human matting and a Mask R-CNN instance segmentation model for dog masks. The current release focuses on OBS Studio on Linux, CUDA acceleration when available, and graceful CPU fallback for testing.
 
 ## Demo
 
@@ -13,6 +13,7 @@ Frackground tracks head movement while preserving hair and face detail. A higher
 ## Features
 
 - OBS video filter for person/background separation.
+- Dog mode using bundled Mask R-CNN instance segmentation.
 - Transparent output for compositing over any OBS scene.
 - Auto greenscreen-style background removal without a physical green screen.
 - ONNX Runtime backend with CUDA preference and CPU fallback.
@@ -58,9 +59,10 @@ cmake --build build
 
 ```sh
 bash scripts/download-rvm-models.sh
+bash scripts/download-maskrcnn-models.sh
 ```
 
-This downloads the RobustVideoMatting MobileNetV3 FP16 ONNX model into `models/`. If present, the model is installed beside the plugin and used as the default model path.
+This downloads the RobustVideoMatting MobileNetV3 FP16 ONNX model and the Mask R-CNN INT8 ONNX model into `models/`. If present, the models are installed beside the plugin and selected internally by the Human/Dog subject mode. Release packaging downloads both models before staging the artifact so they are bundled with the installed plugin.
 
 ## Local Install
 
@@ -88,14 +90,13 @@ Restart OBS, add the `Frackground Background Removal` filter to a video source, 
 ## Ready-To-Test Defaults
 
 - Model: `rvm_mobilenetv3_fp16.onnx` installed beside the plugin.
+- Dog segmentation model: `MaskRCNN-12-int8.onnx` installed beside the plugin.
+- Subject: `Human` by default; switch to `Dog` for dog masks.
 - Backend: prefer CUDA, fall back to CPU if CUDA is unavailable.
-- Quality mode: `Balanced`.
-- Inference size: `512x512`.
-- Test matte strength: `0.24`.
-- Foreground protection: `0.0`.
 - Edge softness: `0.35`.
-- Temporal smoothing: `0.13`.
 - Debug view: off.
+
+Dog mode is instance-segmentation based rather than true video matting. It should preserve dog-shaped foregrounds better than coarse semantic segmentation, but fur/edge quality is still expected to be harder than RVM human hair/face matting.
 
 ## Supported Frame Paths
 
@@ -129,7 +130,7 @@ The artifact is written to `dist/` and uses OBS's expected user install layout.
 - If OBS does not show the filter, confirm `frackground.so` is in `~/.local/lib/obs-plugins/` and restart OBS.
 - If the filter loads but no matte appears, check the `Runtime status` field and OBS logs for model load or inference errors.
 - If CUDA is unavailable, the plugin should fall back to CPU. CPU inference may be too slow for real-time use.
-- If the model path is empty, install or download `rvm_mobilenetv3_fp16.onnx` and select it in the filter settings.
+- If the model path is empty, install or download the selected model and select it in the filter settings.
 - If you upgraded from a pre-release `obs-frackround` build, remove and re-add the filter because the OBS filter ID changed to `obs_frackground_filter`.
 
 ## License

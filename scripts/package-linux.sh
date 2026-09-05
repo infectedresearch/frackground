@@ -9,9 +9,14 @@ package_name="frackground-${version}-linux-x86_64"
 stage_dir="${dist_dir}/${package_name}"
 package_root="${stage_dir}/frackground"
 model_path="${repo_root}/models/rvm_mobilenetv3_fp16.onnx"
+maskrcnn_model_path="${repo_root}/models/MaskRCNN-12-int8.onnx"
 
 if [[ ! -f "${model_path}" ]]; then
   bash "${repo_root}/scripts/download-rvm-models.sh"
+fi
+
+if [[ ! -f "${maskrcnn_model_path}" ]]; then
+  bash "${repo_root}/scripts/download-maskrcnn-models.sh"
 fi
 
 cmake -S "${repo_root}" -B "${build_dir}" -DCMAKE_BUILD_TYPE=RelWithDebInfo

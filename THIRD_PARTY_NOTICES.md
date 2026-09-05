@@ -12,6 +12,17 @@ This project can bundle `rvm_mobilenetv3_fp16.onnx`, the MobileNetV3 FP16 ONNX m
 
 The model license is compatible with this project's GPL-3.0-or-later licensing. When distributing a binary artifact with the model, provide this notice and source links.
 
+## ONNX Model Zoo Mask R-CNN Model
+
+This project can bundle `MaskRCNN-12-int8.onnx`, the Mask R-CNN R-50-FPN INT8 instance segmentation model from the ONNX Model Zoo.
+
+- Project: ONNX Model Zoo
+- Source: https://github.com/onnx/models/tree/main/validated/vision/object_detection_segmentation/mask-rcnn
+- Model: https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/mask-rcnn/model/MaskRCNN-12-int8.onnx
+- License: MIT
+
+The model provides COCO-style instance segmentation classes, including `dog`, `cat`, and `person`.
+
 ## ONNX Runtime
 
 This project links against ONNX Runtime at build/runtime.

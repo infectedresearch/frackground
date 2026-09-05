@@ -9,6 +9,7 @@ Rename primary resource identity to Frackground for OBS Forum policy compliance.
 - Linux x86_64 OBS Studio filter plugin.
 - Background removal / auto greenscreen with transparent output.
 - ONNX Runtime inference using the bundled RobustVideoMatting MobileNetV3 FP16 model.
+- Optional ONNX Runtime Mask R-CNN instance segmentation using the bundled Mask R-CNN INT8 model for dog mode.
 - CUDA preference with CPU fallback.
 - Windows and macOS support are WIP.
 
@@ -30,6 +31,7 @@ frackground/
 └── share/obs/obs-plugins/frackground/
     ├── frackground.effect
     ├── locale/en-US.ini
+    ├── MaskRCNN-12-int8.onnx
     └── rvm_mobilenetv3_fp16.onnx
 ```
 
@@ -37,6 +39,7 @@ frackground/
 
 - Clean configure and build with CMake.
 - Run `frackground-probe models/rvm_mobilenetv3_fp16.onnx`.
+- Run `frackground-probe models/MaskRCNN-12-int8.onnx maskrcnn cpu`.
 - Install locally and verify OBS lists `Frackground Background Removal`.
 - Test with a V4L2 camera source.
 - Test with a media source that provides raw frames.
@@ -48,6 +51,7 @@ frackground/
 - Alpha release; OBS/libobs and ONNX Runtime ABI compatibility are distro-sensitive.
 - The Linux binary artifact is not a universal package.
 - CPU inference is expected to be slow for real-time use.
-- Only RVM-style ONNX models with expected input/output names are supported.
+- RVM human matting and Mask R-CNN dog instance segmentation ONNX models are supported; arbitrary ONNX segmentation models still need dedicated adapters.
+- Dog mode produces instance masks rather than high-detail alpha mattes, so fur/edge quality can be harder than RVM human matting.
 - GPU-rendered sources that do not provide raw frames are not considered supported in this alpha.
 - Users upgrading from pre-release `obs-frackround` builds must re-add the OBS filter because the filter ID changed.

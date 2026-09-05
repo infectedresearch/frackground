@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -20,11 +21,13 @@ struct OnnxModelMetadata {
     std::vector<OnnxTensorInfo> outputs;
 };
 
-struct RvmFrameResult {
+struct MatteFrameResult {
     int width = 0;
     int height = 0;
     std::vector<float> alpha;
 };
+
+using RvmFrameResult = MatteFrameResult;
 
 class OnnxBackend {
 public:
@@ -37,7 +40,17 @@ public:
     bool load_model(const std::string &model_path, bool prefer_cuda);
     bool run_rvm_smoke_test(int width, int height, float downsample_ratio, std::string &error);
     bool run_rvm_frame(const std::vector<float> &rgb_chw, int width, int height, float downsample_ratio,
-                       RvmFrameResult &result, std::string &error);
+                       MatteFrameResult &result, std::string &error);
+    bool run_rvm_frame_fp16(const std::vector<uint16_t> &rgb_chw_fp16, int width, int height, float downsample_ratio,
+                            MatteFrameResult &result, std::string &error);
+    bool run_fcn_smoke_test(int width, int height, int target_class, float confidence_threshold, std::string &error);
+    bool run_fcn_frame(const std::vector<float> &rgb_chw, int width, int height, int target_class,
+                       float confidence_threshold, MatteFrameResult &result, std::string &error);
+    bool run_maskrcnn_smoke_test(int width, int height, int target_class, float score_threshold, float mask_threshold,
+                                 int expand_pixels, std::string &error);
+    bool run_maskrcnn_frame(const std::vector<float> &rgb_chw, int width, int height, int target_class,
+                            float score_threshold, float mask_threshold, int expand_pixels, MatteFrameResult &result,
+                            std::string &error);
     void reset_rvm_state();
     void unload_model();
 

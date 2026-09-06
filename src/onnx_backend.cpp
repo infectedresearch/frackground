@@ -380,6 +380,11 @@ OnnxBackend::OnnxBackend()
 
 OnnxBackend::~OnnxBackend() = default;
 
+bool OnnxBackend::using_cuda() const noexcept
+{
+    return impl_ && impl_->use_cuda;
+}
+
 bool OnnxBackend::load_model(const std::string &model_path, bool prefer_cuda)
 {
     unload_model();

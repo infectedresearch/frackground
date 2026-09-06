@@ -2,7 +2,7 @@
 
 Frackground is a Linux-first OBS Studio filter plugin for high-quality background removal, auto greenscreen, and transparent background output.
 
-It uses ONNX Runtime with an RVM-style video matting model for human matting and a Mask R-CNN instance segmentation model for dog masks. The current release focuses on OBS Studio on Linux, CUDA acceleration when available, and graceful CPU fallback for testing.
+It uses ONNX Runtime with an RVM-style video matting model for human matting. Realtime use needs NVIDIA CUDA. CPU still loads for testing but will not keep up with a live camera.
 
 ## Demo
 
@@ -16,7 +16,7 @@ Frackground tracks head movement while preserving hair and face detail. A higher
 - Dog mode using bundled Mask R-CNN instance segmentation.
 - Transparent output for compositing over any OBS scene.
 - Auto greenscreen-style background removal without a physical green screen.
-- ONNX Runtime backend with CUDA preference and CPU fallback.
+- ONNX Runtime backend with CUDA when available. Resolution drops automatically if inference is too slow.
 - Async worker thread so model loading and inference do not block OBS rendering.
 - Raw frame path for common camera/media formats.
 - Debug mask preview for tuning.
@@ -75,7 +75,9 @@ sudo pacman -S obs-studio onnxruntime-cuda
 yay -S frackground
 ```
 
-For CPU-only testing, use `onnxruntime-cpu` instead of `onnxruntime-cuda`.
+Realtime matting needs `onnxruntime-cuda` (or another ONNX Runtime build with the CUDA execution provider). `onnxruntime-cpu` is only for smoke tests; the filter will warn and drop to a tiny matte if CUDA is not active.
+
+After an `onnxruntime` upgrade, rebuild this plugin. Some distro CUDA builds also need cuDNN visible at load time; the plugin preloads it when it can.
 
 AUR package: https://aur.archlinux.org/packages/frackground
 

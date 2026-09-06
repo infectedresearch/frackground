@@ -9,8 +9,15 @@
 #include "fp16_convert.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -64,6 +71,12 @@ struct FrackgroundFilter {
     int matte_upload_log_count = 0;
     int submit_log_count = 0;
     int filter_video_log_count = 0;
+    int slow_streak = 0;
+    bool warned_cpu = false;
+    bool size_initialized = false;
+    bool scaled_down = false;
+    std::string last_subject;
+    std::string device_label;
 };
 
 static const char *filter_name(void *)
@@ -77,6 +90,274 @@ static std::string module_file_string(const char *file_name)
     std::string result = path ? path : "";
     bfree(path);
     return result;
+}
+
+static bool bundled_model_exists(const char *file_name)
+{
+    const std::string path = module_file_string(file_name);
+    std::error_code ec;
+    return !path.empty() && std::filesystem::is_regular_file(path, ec);
+}
+
+static std::string trim_copy(std::string value)
+{
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
+        value.erase(value.begin());
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
+        value.pop_back();
+    return value;
+}
+
+static std::string detect_nvidia_gpu_name()
+{
+    std::error_code ec;
+    const std::filesystem::path root{"/proc/driver/nvidia/gpus"};
+    if (!std::filesystem::exists(root, ec))
+        return {};
+
+    for (const auto &entry : std::filesystem::directory_iterator(root, ec)) {
+        std::ifstream in(entry.path() / "information");
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("Model:", 0) != 0)
+                continue;
+            std::string name = trim_copy(line.substr(6));
+            if (!name.empty())
+                return name;
+        }
+    }
+    return {};
+}
+
+struct GpuUtil {
+    bool ok = false;
+    unsigned gpu = 0;
+};
+
+static GpuUtil read_nvidia_gpu_util()
+{
+    struct NvmlUtilization {
+        unsigned gpu;
+        unsigned memory;
+    };
+
+    static void *lib = nullptr;
+    static int (*nvml_init)() = nullptr;
+    static int (*nvml_get_handle)(unsigned, void **) = nullptr;
+    static int (*nvml_get_util)(void *, NvmlUtilization *) = nullptr;
+    static bool init_failed = false;
+    static GpuUtil cached;
+    static std::chrono::steady_clock::time_point last{};
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+
+    const auto now = std::chrono::steady_clock::now();
+    if (cached.ok && now - last < std::chrono::milliseconds(500))
+        return cached;
+    last = now;
+
+    if (init_failed)
+        return {};
+
+    if (!lib) {
+        lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) {
+            init_failed = true;
+            return {};
+        }
+        nvml_init = reinterpret_cast<int (*)()>(dlsym(lib, "nvmlInit_v2"));
+        if (!nvml_init)
+            nvml_init = reinterpret_cast<int (*)()>(dlsym(lib, "nvmlInit"));
+        nvml_get_handle = reinterpret_cast<int (*)(unsigned, void **)>(dlsym(lib, "nvmlDeviceGetHandleByIndex_v2"));
+        if (!nvml_get_handle)
+            nvml_get_handle =
+                reinterpret_cast<int (*)(unsigned, void **)>(dlsym(lib, "nvmlDeviceGetHandleByIndex"));
+        nvml_get_util =
+            reinterpret_cast<int (*)(void *, NvmlUtilization *)>(dlsym(lib, "nvmlDeviceGetUtilizationRates"));
+        if (!nvml_init || !nvml_get_handle || !nvml_get_util || nvml_init() != 0) {
+            init_failed = true;
+            return {};
+        }
+    }
+
+    void *device = nullptr;
+    NvmlUtilization util{};
+    if (nvml_get_handle(0, &device) != 0 || nvml_get_util(device, &util) != 0)
+        return cached;
+
+    cached.ok = true;
+    cached.gpu = util.gpu;
+    return cached;
+}
+
+static std::string short_gpu_name(const std::string &name)
+{
+    std::string value = name;
+    const char *prefixes[] = {"NVIDIA GeForce ", "NVIDIA RTX ", "NVIDIA "};
+    for (const char *prefix : prefixes) {
+        const size_t n = std::strlen(prefix);
+        if (value.size() > n && value.compare(0, n, prefix) == 0)
+            return value.substr(n);
+    }
+    return value;
+}
+
+static std::string describe_compute_device(const FrackgroundFilter *filter)
+{
+    if (!filter->inference_worker || !filter->inference_worker->model_loaded())
+        return "Starting";
+    if (filter->inference_worker->using_cuda()) {
+        if (filter->device_label.empty())
+            return "NVIDIA GPU";
+        return short_gpu_name(filter->device_label);
+    }
+    return "CPU";
+}
+
+static std::string describe_quality_tier(int width)
+{
+    if (width >= 1280)
+        return "720p";
+    if (width >= 960)
+        return "540p";
+    if (width >= 640)
+        return "360p";
+    return "288p";
+}
+
+enum class RuntimeHealth { Starting, Good, Reduced, Bad };
+
+static RuntimeHealth runtime_health(const FrackgroundFilter *filter)
+{
+    if (!filter->inference_worker || !filter->inference_worker->model_loaded())
+        return RuntimeHealth::Starting;
+    if (!filter->inference_worker->using_cuda())
+        return RuntimeHealth::Bad;
+    if (filter->scaled_down)
+        return RuntimeHealth::Reduced;
+    return RuntimeHealth::Good;
+}
+
+static void fill_runtime_status(const FrackgroundFilter *filter, std::string &line, std::string &tip,
+                                enum obs_text_info_type &info)
+{
+    const int ms = filter->inference_worker ? filter->inference_worker->last_inference_ms() : 0;
+    const std::string device = describe_compute_device(filter);
+    const std::string tier = describe_quality_tier(filter->model_config.inference_width);
+    const RuntimeHealth health = runtime_health(filter);
+    const GpuUtil util = (health == RuntimeHealth::Good || health == RuntimeHealth::Reduced)
+                             ? read_nvidia_gpu_util()
+                             : GpuUtil{};
+    const std::string load = util.ok ? " · " + std::to_string(util.gpu) + "%" : "";
+
+    if (health == RuntimeHealth::Starting) {
+        line = "Starting...";
+        tip = "Waiting for the model to load.";
+        info = OBS_TEXT_INFO_NORMAL;
+        return;
+    }
+
+    if (health == RuntimeHealth::Bad) {
+        line = device + " · " + tier + " · Too slow";
+        tip = "Running on CPU, so the mask cannot keep up with a live camera. "
+              "Install onnxruntime-cuda and an NVIDIA GPU. An RTX 3060-class card can hold 720p realtime.";
+        info = OBS_TEXT_INFO_ERROR;
+        return;
+    }
+
+    if (health == RuntimeHealth::Reduced) {
+        line = device + " · " + tier + " · Reduced" + load;
+        std::ostringstream out;
+        out << "This GPU dropped below 720p";
+        if (ms > 0)
+            out << " (" << ms << " ms/frame)";
+        if (util.ok)
+            out << ", GPU load " << util.gpu << "%";
+        out << ". Expect a softer cut and more lag. RTX 3060 or better holds full 720p.";
+        tip = out.str();
+        info = OBS_TEXT_INFO_WARNING;
+        return;
+    }
+
+    line = device + " · " + tier + " · Good" + load;
+    std::ostringstream out;
+    out << "Using " << device << " at full 720p quality";
+    if (ms > 0)
+        out << " (" << ms << " ms/frame)";
+    if (util.ok)
+        out << ", GPU load " << util.gpu << "%";
+    out << ". This is what this version is meant to look like.";
+    tip = out.str();
+    info = OBS_TEXT_INFO_NORMAL;
+}
+
+static void publish_runtime_status(FrackgroundFilter *filter)
+{
+    if (!filter->source)
+        return;
+
+    std::string line;
+    std::string tip;
+    enum obs_text_info_type info = OBS_TEXT_INFO_NORMAL;
+    fill_runtime_status(filter, line, tip, info);
+    (void)info;
+
+    obs_data_t *settings = obs_source_get_settings(filter->source);
+    obs_data_set_string(settings, "runtime_status", line.c_str());
+    obs_data_set_string(settings, "runtime_status_tip", tip.c_str());
+    obs_data_release(settings);
+}
+
+static void apply_inference_size(FrackgroundFilter *filter, int width, int height, const char *reason)
+{
+    if (filter->model_config.inference_width == width && filter->model_config.inference_height == height)
+        return;
+
+    filter->model_config.inference_width = width;
+    filter->model_config.inference_height = height;
+    filter->scaled_down = width < 1280;
+    blog(LOG_WARNING, "[frackground] Inference size %dx%d (%s)", width, height, reason);
+    if (filter->inference_worker)
+        filter->inference_worker->configure(filter->model_path, filter->prefer_cuda, filter->model_config);
+    publish_runtime_status(filter);
+}
+
+static void maybe_adapt_inference_size(FrackgroundFilter *filter)
+{
+    if (!filter->inference_worker || !filter->inference_worker->model_loaded())
+        return;
+
+    if (!filter->inference_worker->using_cuda()) {
+        if (!filter->warned_cpu) {
+            filter->warned_cpu = true;
+            blog(LOG_WARNING,
+                 "[frackground] CUDA is not active; running on CPU. Live 60fps matting will stutter. "
+                 "Install ONNX Runtime with CUDA (e.g. onnxruntime-cuda).");
+        }
+        apply_inference_size(filter, 512, 288, "cpu fallback");
+        return;
+    }
+
+    const int ms = filter->inference_worker->last_inference_ms();
+    if (ms <= 0)
+        return;
+
+    if (ms > 24)
+        ++filter->slow_streak;
+    else
+        filter->slow_streak = 0;
+
+    if (filter->slow_streak < 12)
+        return;
+
+    filter->slow_streak = 0;
+    const int width = filter->model_config.inference_width;
+    if (width > 960)
+        apply_inference_size(filter, 960, 540, "inference too slow");
+    else if (width > 640)
+        apply_inference_size(filter, 640, 360, "inference too slow");
+    else if (width > 512)
+        apply_inference_size(filter, 512, 288, "inference too slow");
 }
 
 static void load_effect(FrackgroundFilter *filter)
@@ -112,8 +393,18 @@ static void filter_update(void *data, obs_data_t *settings)
     // RVM runs on the near-full-resolution frame; its downsample_ratio keeps the
     // encoder cheap while the guided upsampler emits a full-res matte.
     filter->model_config.quality_mode = QualityMode::Quality;
-    filter->model_config.inference_width = dog_mode ? 960 : 1280;
-    filter->model_config.inference_height = dog_mode ? 640 : 720;
+    const bool cuda_listed = filter->inference_worker && filter->inference_worker->cuda_available();
+    if (filter->device_label.empty() && cuda_listed)
+        filter->device_label = detect_nvidia_gpu_name();
+    const bool subject_changed = filter->last_subject != subject;
+    if (!filter->size_initialized || subject_changed) {
+        filter->model_config.inference_width = dog_mode ? 960 : (cuda_listed ? 1280 : 512);
+        filter->model_config.inference_height = dog_mode ? 640 : (cuda_listed ? 720 : 288);
+        filter->scaled_down = !dog_mode && !cuda_listed;
+        filter->size_initialized = true;
+        filter->last_subject = subject;
+        filter->slow_streak = 0;
+    }
     // Motion-adaptive: high weight on static pixels (hair shimmer), near-zero on
     // moving pixels so head turns don't trail.
     filter->temporal_smoothing = dog_mode ? 0.02f : 0.7f;
@@ -148,8 +439,7 @@ static void filter_update(void *data, obs_data_t *settings)
     if (filter->inference_worker)
         filter->inference_worker->configure(filter->model_path, filter->prefer_cuda, filter->model_config);
 
-    if (filter->inference_worker)
-        obs_data_set_string(settings, "runtime_status", filter->inference_worker->status().c_str());
+    publish_runtime_status(filter);
 }
 
 static bool frame_format_supported(enum video_format format)
@@ -483,6 +773,7 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
         auto rgb = convert_frame_to_rgb_chw(frame, output_width, output_height);
         submitted = filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height, downsample_ratio);
     }
+    maybe_adapt_inference_size(filter);
     if (submitted) {
         if (!filter->logged_first_submit) {
             blog(LOG_INFO, "[frackground] Submitted raw frame for inference: %ux%u -> %dx%d", frame->width,
@@ -777,20 +1068,33 @@ static void filter_defaults(obs_data_t *settings)
     obs_data_set_default_string(settings, "subject", "human");
     obs_data_set_default_double(settings, "edge_softness", 0.5);
     obs_data_set_default_bool(settings, "debug_view", false);
-    obs_data_set_default_string(settings, "runtime_status", "No model selected");
+    obs_data_set_default_string(settings, "runtime_status", "Starting...");
+    obs_data_set_default_string(settings, "runtime_status_tip", "Hover after the filter has run for a moment.");
 }
 
-static obs_properties_t *filter_properties(void *)
+static obs_properties_t *filter_properties(void *data)
 {
+    auto *filter = static_cast<FrackgroundFilter *>(data);
     obs_properties_t *props = obs_properties_create();
 
     obs_property_t *subject = obs_properties_add_list(props, "subject", obs_module_text("Subject"),
                                                       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
     obs_property_list_add_string(subject, obs_module_text("SubjectHuman"), "human");
-    obs_property_list_add_string(subject, obs_module_text("SubjectDog"), "dog");
+    if (bundled_model_exists("MaskRCNN-12-int8.onnx"))
+        obs_property_list_add_string(subject, obs_module_text("SubjectDog"), "dog");
     obs_properties_add_float_slider(props, "edge_softness", obs_module_text("EdgeSoftness"), 0.0, 1.0,
                                      0.01);
-    obs_properties_add_text(props, "runtime_status", obs_module_text("Status"), OBS_TEXT_INFO);
+    obs_property_t *status = obs_properties_add_text(props, "runtime_status", obs_module_text("Status"),
+                                                     OBS_TEXT_INFO);
+    if (filter) {
+        publish_runtime_status(filter);
+        std::string line;
+        std::string tip;
+        enum obs_text_info_type info = OBS_TEXT_INFO_NORMAL;
+        fill_runtime_status(filter, line, tip, info);
+        obs_property_set_long_description(status, tip.c_str());
+        obs_property_text_set_info_type(status, info);
+    }
     obs_properties_add_bool(props, "debug_view", obs_module_text("DebugView"));
 
     return props;
@@ -819,7 +1123,7 @@ static void filter_render(void *data, gs_effect_t *)
 
     update_matte_texture(filter);
 
-    if (!obs_source_process_filter_begin(filter->source, GS_RGBA, OBS_ALLOW_DIRECT_RENDERING)) {
+    if (!obs_source_process_filter_begin(filter->source, GS_RGBA, OBS_NO_DIRECT_RENDERING)) {
         obs_source_skip_video_filter(filter->source);
         return;
     }

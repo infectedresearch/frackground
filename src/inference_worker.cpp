@@ -117,23 +117,19 @@ void InferenceWorker::configure(std::string model_path, bool prefer_cuda, ModelR
 {
     {
         std::lock_guard lock(mutex_);
-        const bool model_config_unchanged =
-            model_path == model_path_ && prefer_cuda == prefer_cuda_ &&
-            config.model_type == config_.model_type &&
-            config.inference_width == config_.inference_width && config.inference_height == config_.inference_height &&
-            config.quality_mode == config_.quality_mode && config.fcn_target_class == config_.fcn_target_class &&
-            config.fcn_confidence_threshold == config_.fcn_confidence_threshold &&
-            config.maskrcnn_target_class == config_.maskrcnn_target_class &&
-            config.maskrcnn_score_threshold == config_.maskrcnn_score_threshold &&
-            config.maskrcnn_mask_threshold == config_.maskrcnn_mask_threshold &&
-            config.maskrcnn_expand_pixels == config_.maskrcnn_expand_pixels;
+        const bool model_reload_needed =
+            model_path != model_path_ || prefer_cuda != prefer_cuda_ || config.model_type != config_.model_type ||
+            config.quality_mode != config_.quality_mode || config.fcn_target_class != config_.fcn_target_class ||
+            config.fcn_confidence_threshold != config_.fcn_confidence_threshold ||
+            config.maskrcnn_target_class != config_.maskrcnn_target_class ||
+            config.maskrcnn_score_threshold != config_.maskrcnn_score_threshold ||
+            config.maskrcnn_mask_threshold != config_.maskrcnn_mask_threshold ||
+            config.maskrcnn_expand_pixels != config_.maskrcnn_expand_pixels;
 
-        if (model_config_unchanged && config.temporal_smoothing == config_.temporal_smoothing)
-            return;
-
-        if (model_config_unchanged) {
+        if (!model_reload_needed) {
+            config_.inference_width = config.inference_width;
+            config_.inference_height = config.inference_height;
             config_.temporal_smoothing = config.temporal_smoothing;
-            blog(LOG_INFO, "[frackground] Temporal smoothing updated: %.2f", config_.temporal_smoothing);
             return;
         }
 
@@ -267,6 +263,18 @@ bool InferenceWorker::model_loaded() const
     return loaded_;
 }
 
+int InferenceWorker::last_inference_ms() const
+{
+    std::lock_guard lock(mutex_);
+    return last_inference_ms_;
+}
+
+bool InferenceWorker::using_cuda() const
+{
+    std::lock_guard lock(mutex_);
+    return using_cuda_;
+}
+
 void InferenceWorker::run()
 {
     while (true) {
@@ -335,12 +343,16 @@ void InferenceWorker::run()
                 blog(LOG_INFO, "[frackground] %s", backend_.status().c_str());
                 std::lock_guard lock(mutex_);
                 loaded_ = loaded;
+                using_cuda_ = backend_.using_cuda();
+                last_inference_ms_ = 0;
                 status_ = backend_.status() + "; " + adapter_status;
                 continue;
             }
 
             std::lock_guard lock(mutex_);
             loaded_ = loaded;
+            using_cuda_ = false;
+            last_inference_ms_ = 0;
             latest_matte_ = {};
             latest_matte_sequence_ = 0;
             status_ = backend_.status();
@@ -388,6 +400,7 @@ void InferenceWorker::run()
                 latest_matte_ = std::move(result);
                 matte_u8_width_ = latest_matte_.width;
                 matte_u8_height_ = latest_matte_.height;
+                last_inference_ms_ = static_cast<int>(elapsed_ms);
                 ++latest_matte_sequence_;
                 status_ = "Inference ok; last frame " + std::to_string(elapsed_ms) + " ms";
                 if (!logged_inference_ok_) {

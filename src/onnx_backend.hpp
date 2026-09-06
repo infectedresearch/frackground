@@ -55,6 +55,7 @@ public:
     void unload_model();
 
     [[nodiscard]] bool cuda_available() const noexcept { return cuda_available_; }
+    [[nodiscard]] bool using_cuda() const noexcept;
     [[nodiscard]] bool migraphx_available() const noexcept { return migraphx_available_; }
     [[nodiscard]] bool model_loaded() const noexcept { return model_loaded_; }
     [[nodiscard]] const std::string &status() const noexcept { return status_; }

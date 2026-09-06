@@ -27,7 +27,7 @@ VertOut VSDefault(VertData v)
 {
     VertOut o;
     o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
-    o.uv = v.uv;
+    o.uv = float2(v.uv.x, 1.0 - v.uv.y);
     return o;
 }
 

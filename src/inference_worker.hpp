@@ -35,6 +35,8 @@ public:
 
     [[nodiscard]] std::string status() const;
     [[nodiscard]] bool model_loaded() const;
+    [[nodiscard]] int last_inference_ms() const;
+    [[nodiscard]] bool using_cuda() const;
     [[nodiscard]] bool cuda_available() const noexcept { return backend_.cuda_available(); }
     [[nodiscard]] bool migraphx_available() const noexcept { return backend_.migraphx_available(); }
     [[nodiscard]] const std::vector<std::string> &providers() const noexcept { return backend_.providers(); }
@@ -73,4 +75,6 @@ private:
     bool logged_inference_ok_ = false;
     bool logged_inference_error_ = false;
     int inference_ok_log_count_ = 0;
+    int last_inference_ms_ = 0;
+    bool using_cuda_ = false;
 };

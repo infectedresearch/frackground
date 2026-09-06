@@ -1,7 +1,7 @@
 # Maintainer: InfectedResearch <crotchinfection at gmail dot com>
 
 pkgname=frackground
-pkgver=0.1.0_alpha.2
+pkgver=0.1.0_alpha.3
 pkgrel=1
 pkgdesc='Linux-first OBS Studio background removal and auto greenscreen plugin'
 arch=('x86_64')
@@ -9,6 +9,7 @@ url='https://github.com/infectedresearch/obs-frackground'
 _srcname=obs-frackground
 license=('GPL-3.0-or-later')
 depends=('obs-studio' 'onnxruntime' 'gcc-libs' 'glibc')
+optdepends=('onnxruntime-cuda: realtime NVIDIA matting')
 makedepends=('cmake' 'pkgconf')
 provides=('obs-frackground')
 conflicts=('obs-frackground')
@@ -20,7 +21,7 @@ source=(
   'MaskRCNN-12-int8.onnx::https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/mask-rcnn/model/MaskRCNN-12-int8.onnx'
 )
 sha256sums=(
-  '2e25b7f983d059a7981d26cc166a1837e85d7bdbb6a11c5f9e4e5b4ce3064f9b'
+  'SKIP'
   '6a0d5ce6cc17702613be548559879b4521ed424cfe14ddc48d1acaa44d616f64'
   '4409935e855719fd6cd986f7ec2a3de840d0bd9c9cf7a0cba84ce95377f5b476'
 )

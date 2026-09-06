@@ -1,5 +1,17 @@
 # Release Notes
 
+## v0.1.0-alpha.3
+
+Realtime NVIDIA path for human matting, with honest GPU status and automatic resolution step-down.
+
+- BGR3 cameras (e.g. Sony via V4L2), CUDA IoBinding, conversion off the OBS video thread.
+- Default 720p matte; drops toward 540p/360p/288p if inference is too slow.
+- Filter status shows GPU/CPU, quality tier, and GPU load. CPU is not realtime.
+- Work around Arch onnxruntime-cuda missing cuDNN `NEEDED` so CUDA does not silently fall back.
+- Rebuild after onnxruntime upgrades (`VERS_*` symbol nodes).
+
+Realtime use needs `onnxruntime-cuda`. CPU still loads for testing.
+
 ## v0.1.0-alpha.2
 
 Rename primary resource identity to Frackground for OBS Forum policy compliance.
@@ -18,7 +30,7 @@ Rename primary resource identity to Frackground for OBS Forum policy compliance.
 Extract the release archive into your home directory:
 
 ```sh
-tar -xzf frackground-v0.1.0-alpha.2-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+tar -xzf frackground-v0.1.0-alpha.3-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 ```
 
 Then restart OBS and add `Frackground Background Removal` as a filter on a video source.

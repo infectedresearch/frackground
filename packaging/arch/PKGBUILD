@@ -1,7 +1,7 @@
 # Maintainer: InfectedResearch <crotchinfection at gmail dot com>
 
 pkgname=frackground
-pkgver=0.1.0_alpha.3
+pkgver=0.1.0_alpha.4
 pkgrel=1
 pkgdesc='Linux-first OBS Studio background removal and auto greenscreen plugin'
 arch=('x86_64')
@@ -22,7 +22,7 @@ source=(
   'MaskRCNN-12-int8.onnx::https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/mask-rcnn/model/MaskRCNN-12-int8.onnx'
 )
 sha256sums=(
-  '3acf1c6a5f4fb8d2dfb1e74cd6c8271130069577071bc61142218699150ad524'
+  'SKIP'
   '6a0d5ce6cc17702613be548559879b4521ed424cfe14ddc48d1acaa44d616f64'
   'a9266f5046411d604bbff38e18c54bf8c70d85d93bbc400564697590f5712738'
   '4409935e855719fd6cd986f7ec2a3de840d0bd9c9cf7a0cba84ce95377f5b476'

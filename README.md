@@ -100,6 +100,7 @@ Restart OBS, add the `Frackground Background Removal` filter to a video source, 
 - Quality: `High (ResNet50)` by default (switch to `Fast (MobileNetV3)` on mid-range GPUs).
 - Backend: prefer CUDA, fall back to CPU if CUDA is unavailable.
 - Edge softness: `0.08`.
+- Match background lighting: `0.50` (auto-detects the visible background behind your camera; set to `0.0` to disable).
 - Debug view: off.
 
 Dog mode is instance-segmentation based rather than true video matting. It should preserve dog-shaped foregrounds better than coarse semantic segmentation, but fur/edge quality is still expected to be harder than RVM human hair/face matting.

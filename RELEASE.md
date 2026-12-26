@@ -1,5 +1,12 @@
 # Release Notes
 
+## v0.1.0-alpha.4
+
+Fix 60fps OBS render lag and add automatic background lighting matching.
+
+- Fix `filter_video` holding `libobs`'s `filter_mutex` during inference, eliminating render-thread stalls and skipped frames at 60 fps.
+- Add automatic background detection in the active OBS scene (`video_tick` scene scan) with a single **`Match background lighting`** slider (`0.00–1.00`) applying filmic exposure harmony, smooth directional ambient color tint, shadow black-floor matching, and bright-only optical light wrap.
+
 ## v0.1.0-alpha.3
 
 Realtime NVIDIA path for human matting, with upright video fix, clean hair/fur edges, zero-lag motion tracking, honest GPU status, and automatic resolution step-down.
@@ -33,7 +40,7 @@ Rename primary resource identity to Frackground for OBS Forum policy compliance.
 Extract the release archive into your home directory:
 
 ```sh
-tar -xzf frackground-v0.1.0-alpha.3-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+tar -xzf frackground-v0.1.0-alpha.4-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 ```
 
 Then restart OBS and add `Frackground Background Removal` as a filter on a video source.

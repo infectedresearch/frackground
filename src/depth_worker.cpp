@@ -507,9 +507,11 @@ void DepthWorker::run()
 
                 const float ao = 1.0f - std::clamp((d_wide[idx] - d_smooth[idx]) * 4.0f, 0.0f, 0.42f);
 
+                // Pack (Nx, Ny, Depth, AO); Nz is reconstructed in HLSL as sqrt(1 - Nx^2 - Ny^2)
+                // so the pixel shader has both full 3D normals and 3D depth for ray-marched shadows.
                 out_rgba[idx * 4 + 0] = to_u8(nx * 0.5f + 0.5f);
                 out_rgba[idx * 4 + 1] = to_u8(ny * 0.5f + 0.5f);
-                out_rgba[idx * 4 + 2] = to_u8(nz * 0.5f + 0.5f);
+                out_rgba[idx * 4 + 2] = to_u8(std::clamp(d_smooth[idx], 0.0f, 1.0f));
                 out_rgba[idx * 4 + 3] = to_u8(ao);
 
                 // Accumulate SH fit on every 4th interior foreground pixel in linear light

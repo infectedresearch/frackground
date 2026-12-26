@@ -55,7 +55,7 @@ float3 lin_to_srgb(float3 c)
 
 float wrap_lambert(float ndotl)
 {
-    float t = saturate((ndotl + 0.35) / 1.35);
+    float t = saturate((ndotl + 0.25) / 1.25);
     return t * t * (3.0 - 2.0 * t);
 }
 
@@ -74,21 +74,71 @@ float3 sample_bg_blur(float2 uv)
     return sum;
 }
 
+// Screen-space 3D ray-marched self-shadowing across the Depth-Anything-V2 depth map.
+// Returns visibility in [0.42, 1.0]: 1.0 = lit, lower = cast shadow from nose/hand/collar/brow.
+float trace_3d_shadow(float2 uv, float depth_here, float2 light_xy)
+{
+    float len_xy = length(light_xy);
+    if (len_xy < 0.05)
+        return 1.0;
+
+    float2 step_uv = (light_xy / len_xy) * float2(0.0085, 0.015);
+    float occ = 0.0;
+    float bias = 0.022;
+
+    // 6-step ray march toward the dominant light in screen-space 3D depth
+    float2 p = uv + step_uv;
+    float d1 = normal_ao.Sample(linear_clamp, p).b;
+    float m1 = matte.Sample(linear_clamp, p).r;
+    occ = max(occ, saturate((d1 - depth_here - bias) * 7.5) * m1 * 1.00);
+
+    p += step_uv;
+    float d2 = normal_ao.Sample(linear_clamp, p).b;
+    float m2 = matte.Sample(linear_clamp, p).r;
+    occ = max(occ, saturate((d2 - depth_here - bias * 1.3) * 7.0) * m2 * 0.90);
+
+    p += step_uv;
+    float d3 = normal_ao.Sample(linear_clamp, p).b;
+    float m3 = matte.Sample(linear_clamp, p).r;
+    occ = max(occ, saturate((d3 - depth_here - bias * 1.6) * 6.5) * m3 * 0.78);
+
+    p += step_uv;
+    float d4 = normal_ao.Sample(linear_clamp, p).b;
+    float m4 = matte.Sample(linear_clamp, p).r;
+    occ = max(occ, saturate((d4 - depth_here - bias * 2.0) * 6.0) * m4 * 0.65);
+
+    p += step_uv;
+    float d5 = normal_ao.Sample(linear_clamp, p).b;
+    float m5 = matte.Sample(linear_clamp, p).r;
+    occ = max(occ, saturate((d5 - depth_here - bias * 2.4) * 5.5) * m5 * 0.50);
+
+    p += step_uv;
+    float d6 = normal_ao.Sample(linear_clamp, p).b;
+    float m6 = matte.Sample(linear_clamp, p).r;
+    occ = max(occ, saturate((d6 - depth_here - bias * 2.8) * 5.0) * m6 * 0.35);
+
+    return 1.0 - occ * 0.58;
+}
+
 float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
 {
     float strength = scene_match;
     float3 fg_lin = srgb_to_lin(fg_srgb);
 
-    // 3D surface normal & ambient occlusion from Depth-Anything-V2-Small (when available)
+    // Unpack 3D normal (Nx, Ny -> reconstruct Nz), 3D Depth, and 3D Depth AO
     float3 N = float3(0.0, 0.0, 1.0);
+    float depth_here = 0.5;
     float ao = 1.0;
     if (use_3d_normals > 0.5) {
         float4 nao = normal_ao.Sample(linear_clamp, uv);
-        N = normalize(nao.rgb * 2.0 - float3(1.0, 1.0, 1.0));
+        float2 nxy = nao.rg * 2.0 - float2(1.0, 1.0);
+        float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.02));
+        N = normalize(float3(nxy.x, nxy.y, nz));
+        depth_here = nao.b;
         ao = nao.a;
     }
 
-    // 8-direction 3D light dome sampled in true LINEAR light from the auto-detected background
+    // Sample 8 probes from the background scene (which physically sits BEHIND the person: Z < 0!)
     float3 c0 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.18, 0.22)).rgb);
     float3 c1 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.28, 0.48)).rgb);
     float3 c2 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.20, 0.78)).rgb);
@@ -98,56 +148,99 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
     float3 c6 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.50, 0.14)).rgb);
     float3 c7 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.50, 0.85)).rgb);
 
-    float3 d0 = normalize(float3(-0.80, -0.45, 0.38));
-    float3 d1 = normalize(float3(-0.88,  0.00, 0.47));
-    float3 d2 = normalize(float3(-0.75,  0.45, 0.48));
-    float3 d3 = normalize(float3( 0.80, -0.45, 0.38));
-    float3 d4 = normalize(float3( 0.88,  0.00, 0.47));
-    float3 d5 = normalize(float3( 0.75,  0.45, 0.48));
-    float3 d6 = normalize(float3( 0.00, -0.82, 0.57));
-    float3 d7 = normalize(float3( 0.00,  0.70, 0.71));
+    // True back-hemisphere light vectors (negative Z = behind subject!):
+    // A lamp behind your head illuminates grazing side/back-facing normals (ear, hair,
+    // back of jaw, shoulder ridge), NOT the front of your face facing the camera!
+    float3 d0 = normalize(float3(-0.82, -0.42, -0.38));
+    float3 d1 = normalize(float3(-0.88,  0.00, -0.47));
+    float3 d2 = normalize(float3(-0.78,  0.42, -0.46));
+    float3 d3 = normalize(float3( 0.82, -0.42, -0.38));
+    float3 d4 = normalize(float3( 0.88,  0.00, -0.47));
+    float3 d5 = normalize(float3( 0.78,  0.42, -0.46));
+    float3 d6 = normalize(float3( 0.00, -0.82, -0.57));
+    float3 d7 = normalize(float3( 0.00,  0.70,  0.71)); // soft bounce from desk/table in front
 
-    float fresnel = pow(saturate(1.0 - N.z), 3.2);
+    // Find the dominant bright light direction in the scene for 3D ray-marched cast shadows
+    float2 dom_xy = d0.xy;
+    float dom_l = rgb_luma(c0);
+    float pl;
+    pl = rgb_luma(c1); if (pl > dom_l) { dom_l = pl; dom_xy = d1.xy; }
+    pl = rgb_luma(c2); if (pl > dom_l) { dom_l = pl; dom_xy = d2.xy; }
+    pl = rgb_luma(c3); if (pl > dom_l) { dom_l = pl; dom_xy = d3.xy; }
+    pl = rgb_luma(c4); if (pl > dom_l) { dom_l = pl; dom_xy = d4.xy; }
+    pl = rgb_luma(c5); if (pl > dom_l) { dom_l = pl; dom_xy = d5.xy; }
+    pl = rgb_luma(c6); if (pl > dom_l) { dom_l = pl; dom_xy = d6.xy; }
 
-    float3 diff_env = float3(0.0, 0.0, 0.0);
-    float3 env_ref  = float3(0.0, 0.0, 0.0);
-    float3 spec_env = float3(0.0, 0.0, 0.0);
-
-    diff_env += c0 * wrap_lambert(dot(N, d0)); env_ref += c0 * wrap_lambert(d0.z); spec_env += c0 * (fresnel * saturate(dot(N.xy, d0.xy) * 0.65 + 0.35));
-    diff_env += c1 * wrap_lambert(dot(N, d1)); env_ref += c1 * wrap_lambert(d1.z); spec_env += c1 * (fresnel * saturate(dot(N.xy, d1.xy) * 0.65 + 0.35));
-    diff_env += c2 * wrap_lambert(dot(N, d2)); env_ref += c2 * wrap_lambert(d2.z); spec_env += c2 * (fresnel * saturate(dot(N.xy, d2.xy) * 0.65 + 0.35));
-    diff_env += c3 * wrap_lambert(dot(N, d3)); env_ref += c3 * wrap_lambert(d3.z); spec_env += c3 * (fresnel * saturate(dot(N.xy, d3.xy) * 0.65 + 0.35));
-    diff_env += c4 * wrap_lambert(dot(N, d4)); env_ref += c4 * wrap_lambert(d4.z); spec_env += c4 * (fresnel * saturate(dot(N.xy, d4.xy) * 0.65 + 0.35));
-    diff_env += c5 * wrap_lambert(dot(N, d5)); env_ref += c5 * wrap_lambert(d5.z); spec_env += c5 * (fresnel * saturate(dot(N.xy, d5.xy) * 0.65 + 0.35));
-    diff_env += c6 * wrap_lambert(dot(N, d6)); env_ref += c6 * wrap_lambert(d6.z); spec_env += c6 * (fresnel * saturate(dot(N.xy, d6.xy) * 0.65 + 0.35));
-    diff_env += c7 * wrap_lambert(dot(N, d7)); env_ref += c7 * wrap_lambert(d7.z); spec_env += c7 * (fresnel * saturate(dot(N.xy, d7.xy) * 0.65 + 0.35));
+    float shadow_vis = 1.0;
+    if (use_3d_normals > 0.5 && dom_l > 0.04)
+        shadow_vis = trace_3d_shadow(uv, depth_here, dom_xy);
 
     float3 bg_avg_lin = (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7) * 0.125;
     float bg_l_lin = max(rgb_luma(bg_avg_lin), 0.006);
-    float target_exp = clamp(pow(bg_l_lin / 0.08, 0.25), 0.55, 1.18);
 
-    // Gentle SH de-lighting removes part of the original room's directional key light
+    // 1. Soft indirect room bounce lighting on the FRONT of the face (from the walls/room
+    //    behind the camera). Dimmer and softer than direct background light sources!
+    float front_facing = saturate(N.z * 0.75 + 0.25);
+    float3 front_bounce = bg_avg_lin * (0.48 * front_facing);
+
+    // 2. Direct grazing diffuse from the back-hemisphere lights (ONLY hits 3D surfaces
+    //    angled sideways/backward toward each light; front of face gets ~0 direct hit!)
+    float3 side_diff = float3(0.0, 0.0, 0.0);
+    side_diff += c0 * wrap_lambert(dot(N, d0));
+    side_diff += c1 * wrap_lambert(dot(N, d1));
+    side_diff += c2 * wrap_lambert(dot(N, d2));
+    side_diff += c3 * wrap_lambert(dot(N, d3));
+    side_diff += c4 * wrap_lambert(dot(N, d4));
+    side_diff += c5 * wrap_lambert(dot(N, d5));
+    side_diff += c6 * wrap_lambert(dot(N, d6));
+    side_diff += c7 * wrap_lambert(dot(N, d7)) * 0.45;
+    side_diff *= (0.38 * shadow_vis);
+
+    // 3. Physically-based Fresnel back-rim & hair/edge backlight scatter!
+    //    Peaks strongly on grazing 3D edges (N.z small) facing a bright light behind you.
+    float fresnel = pow(saturate(1.0 - N.z), 2.6);
+    float3 rim_env = float3(0.0, 0.0, 0.0);
+    rim_env += c0 * saturate(dot(N.xy, d0.xy) * 0.75 + 0.25);
+    rim_env += c1 * saturate(dot(N.xy, d1.xy) * 0.75 + 0.25);
+    rim_env += c2 * saturate(dot(N.xy, d2.xy) * 0.75 + 0.25);
+    rim_env += c3 * saturate(dot(N.xy, d3.xy) * 0.75 + 0.25);
+    rim_env += c4 * saturate(dot(N.xy, d4.xy) * 0.75 + 0.25);
+    rim_env += c5 * saturate(dot(N.xy, d5.xy) * 0.75 + 0.25);
+    rim_env += c6 * saturate(dot(N.xy, d6.xy) * 0.75 + 0.25);
+    rim_env *= 0.22;
+
+    // 4. Local direct occlusion backlight: when your head sits DIRECTLY in front of a bright
+    //    lamp (e.g. oil lamp behind your head), the light does NOT illuminate your front face —
+    //    instead it creates a crisp golden rim halo along the silhouette edges and translucent hair!
+    float3 bg_local_lin = srgb_to_lin(sample_bg_blur(uv));
+    float local_bright = smoothstep(0.10, 0.60, rgb_luma(bg_local_lin));
+    // Slight silhouette darkening on front-facing center when strongly backlit (real camera exposure!)
+    float backlit_shade = 1.0 - local_bright * saturate(N.z) * (0.28 * strength);
+
+    // Normalize total 3D irradiance relative to room exposure
+    float target_exp = clamp(pow(bg_l_lin / 0.08, 0.26), 0.50, 1.18);
+    float3 total_irrad = front_bounce + side_diff;
+    float irrad_ref = max(rgb_luma(bg_avg_lin * 0.62), 0.008);
+
+    // Gentle SH de-lighting removes part of original studio/monitor directional key light
     float delight = 1.0;
     if (use_3d_normals > 0.5) {
         float s_orig = clamp(dot(orig_light_sh, float4(1.0, N.x, N.y, N.z)), 0.55, 1.65);
         delight = pow(s_orig, -0.45 * strength);
     }
 
-    float env_ref_l = max(rgb_luma(env_ref), 0.01);
-    float3 L_target = (diff_env / env_ref_l) * (target_exp * ao);
+    float3 L_target = (total_irrad / irrad_ref) * (target_exp * ao * backlit_shade);
     float L_target_l = rgb_luma(L_target);
-    // Keep chroma slightly tempered so skin and fabrics stay lifelike
-    L_target = lerp(float3(L_target_l, L_target_l, L_target_l), L_target, 0.72);
+    L_target = lerp(float3(L_target_l, L_target_l, L_target_l), L_target, 0.70);
 
-    // Pure linear multiplicative diffuse transport: black/dark clothing stays true
-    // black and never flickers into flesh/brown hues.
+    // Pure linear multiplicative diffuse transport (dark clothes stay true black!)
     float3 lit_diffuse = fg_lin * delight * lerp(float3(1.0, 1.0, 1.0), L_target, strength);
 
-    // Subtle dielectric Fresnel grazing sheen on 3D folds facing bright light sources
-    float spec_bright = smoothstep(0.06, 0.45, rgb_luma(spec_env));
-    float3 lit_spec = spec_env * (spec_bright * 0.045 * strength * ao);
+    // Grazing Fresnel back-rim sheen on 3D edges facing bright background lights
+    float rim_bright = smoothstep(0.05, 0.42, rgb_luma(rim_env));
+    float3 lit_rim = rim_env * (fresnel * rim_bright * 0.14 * strength * ao * shadow_vis);
 
-    // Bright-only linear optical light wrap along silhouette edge
+    // Bright-only optical light wrap + translucent hair/edge backlighting
     float2 d_in = matte_texel * 6.0;
     float2 d_out = matte_texel * 12.0;
     float inner_alpha =
@@ -164,12 +257,13 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
           matte.Sample(linear_clamp, uv + float2( 0.0,  d_out.y)).r +
           matte.Sample(linear_clamp, uv + float2( 0.0, -d_out.y)).r) * 0.5) * 0.1;
 
-    float edge_band = saturate((matte_alpha - inner_alpha) * 2.0);
-    float3 bg_soft_lin = srgb_to_lin(sample_bg_blur(uv));
-    float bg_bright = smoothstep(0.08, 0.55, rgb_luma(bg_soft_lin));
-    float3 wrap_lin = bg_soft_lin * (edge_band * bg_bright * (0.25 * strength));
+    float edge_band = saturate((matte_alpha - inner_alpha) * 2.2);
+    // Semi-transparent hair strands (0.1..0.85 alpha) get strong backlit translucency!
+    float hair_translucency = (1.0 - smoothstep(0.35, 0.92, matte_alpha)) * matte_alpha;
+    float wrap_mask = max(edge_band, hair_translucency * 1.4);
+    float3 wrap_lin = bg_local_lin * (wrap_mask * local_bright * 0.34 * strength);
 
-    return lin_to_srgb(lit_diffuse + lit_spec + wrap_lin);
+    return lin_to_srgb(lit_diffuse + lit_rim + wrap_lin);
 }
 
 float4 PSDraw(VertOut v) : TARGET

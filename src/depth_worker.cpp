@@ -277,7 +277,7 @@ bool DepthWorker::submit_rgb_u8(std::vector<uint8_t> rgb_u8, int width, int heig
 }
 
 bool DepthWorker::latest_normal_ao(int &width, int &height, std::vector<uint8_t> &rgba,
-                                   std::array<float, 4> &orig_light_sh) const
+                                   std::array<float, 4> &orig_light_sh, std::array<float, 4> &fg_tone_stats) const
 {
     std::lock_guard lock(mutex_);
     if (latest_rgba_.empty() || latest_w_ <= 0 || latest_h_ <= 0)
@@ -286,6 +286,7 @@ bool DepthWorker::latest_normal_ao(int &width, int &height, std::vector<uint8_t>
     height = latest_h_;
     rgba.assign(latest_rgba_.begin(), latest_rgba_.end());
     orig_light_sh = latest_orig_sh_;
+    fg_tone_stats = latest_fg_tone_;
     return true;
 }
 
@@ -316,8 +317,14 @@ void DepthWorker::run()
     std::vector<float> d_smooth;
     std::vector<float> d_wide;
     std::vector<uint8_t> out_rgba;
+    std::vector<uint8_t> fg_r_samples;
+    std::vector<uint8_t> fg_g_samples;
+    std::vector<uint8_t> fg_b_samples;
+    std::vector<uint8_t> fg_l_samples;
     std::array<float, 4> sh_ema{1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> tone_ema{0.0f, 0.0f, 0.0f, 0.0f};
     bool sh_initialized = false;
+    bool tone_initialized = false;
     bool logged_ok = false;
 
     while (true) {
@@ -363,6 +370,7 @@ void DepthWorker::run()
             }
             depth_ema.clear();
             sh_initialized = false;
+            tone_initialized = false;
             logged_ok = false;
             std::lock_guard lock(mutex_);
             loaded_ = ok;
@@ -372,6 +380,7 @@ void DepthWorker::run()
                 latest_h_ = 0;
                 latest_sequence_ = 0;
                 latest_orig_sh_ = {1.0f, 0.0f, 0.0f, 0.0f};
+                latest_fg_tone_ = {0.0f, 0.0f, 0.0f, 0.0f};
             }
             continue;
         }
@@ -417,12 +426,55 @@ void DepthWorker::run()
             std::fill(weight_d.begin(), weight_d.end(), 1.0f);
         }
 
-        // Foreground-only p2..p98 normalization
+        // Foreground-only p2..p98 normalization + black-floor / highlight tone stats for auto matching
         fg_samples.clear();
         fg_samples.reserve(n / 4);
+        fg_r_samples.clear();
+        fg_g_samples.clear();
+        fg_b_samples.clear();
+        fg_l_samples.clear();
+        fg_r_samples.reserve(n / 4);
+        fg_g_samples.reserve(n / 4);
+        fg_b_samples.reserve(n / 4);
+        fg_l_samples.reserve(n / 4);
         for (size_t i = 0; i < n; i += 2) {
             if (alpha_d[i] > 0.70f)
                 fg_samples.push_back(depth_raw[i]);
+            if (alpha_d[i] > 0.85f) {
+                const uint8_t r8 = rgb[i * 3 + 0];
+                const uint8_t g8 = rgb[i * 3 + 1];
+                const uint8_t b8 = rgb[i * 3 + 2];
+                const uint8_t l8 = static_cast<uint8_t>((54u * r8 + 183u * g8 + 19u * b8) >> 8);
+                fg_r_samples.push_back(r8);
+                fg_g_samples.push_back(g8);
+                fg_b_samples.push_back(b8);
+                fg_l_samples.push_back(l8);
+            }
+        }
+        if (fg_l_samples.size() >= 128) {
+            const size_t p2_idx = fg_l_samples.size() * 2 / 100;
+            const size_t p98_idx = std::min(fg_l_samples.size() - 1, fg_l_samples.size() * 98 / 100);
+            std::nth_element(fg_r_samples.begin(), fg_r_samples.begin() + static_cast<ptrdiff_t>(p2_idx),
+                             fg_r_samples.end());
+            std::nth_element(fg_g_samples.begin(), fg_g_samples.begin() + static_cast<ptrdiff_t>(p2_idx),
+                             fg_g_samples.end());
+            std::nth_element(fg_b_samples.begin(), fg_b_samples.begin() + static_cast<ptrdiff_t>(p2_idx),
+                             fg_b_samples.end());
+            std::nth_element(fg_l_samples.begin(), fg_l_samples.begin() + static_cast<ptrdiff_t>(p98_idx),
+                             fg_l_samples.end());
+            const std::array<float, 4> cur_tone{
+                static_cast<float>(fg_r_samples[p2_idx]) * inv255,
+                static_cast<float>(fg_g_samples[p2_idx]) * inv255,
+                static_cast<float>(fg_b_samples[p2_idx]) * inv255,
+                std::max(static_cast<float>(fg_l_samples[p98_idx]) * inv255, 0.05f),
+            };
+            if (!tone_initialized) {
+                tone_ema = cur_tone;
+                tone_initialized = true;
+            } else {
+                for (int i = 0; i < 4; ++i)
+                    tone_ema[i] = tone_ema[i] * 0.94f + cur_tone[i] * 0.06f;
+            }
         }
         if (fg_samples.size() < 64) {
             fg_samples.clear();
@@ -572,6 +624,7 @@ void DepthWorker::run()
         latest_w_ = w;
         latest_h_ = h;
         latest_orig_sh_ = sh_ema;
+        latest_fg_tone_ = tone_initialized ? tone_ema : std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
         ++latest_sequence_;
     }
 }

@@ -37,7 +37,7 @@ public:
                        int matte_width, int matte_height);
 
     bool latest_normal_ao(int &width, int &height, std::vector<uint8_t> &rgba,
-                          std::array<float, 4> &orig_light_sh) const;
+                          std::array<float, 4> &orig_light_sh, std::array<float, 4> &fg_tone_stats) const;
     [[nodiscard]] uint64_t latest_sequence() const;
     [[nodiscard]] bool active() const;
 
@@ -70,5 +70,6 @@ private:
     int latest_w_ = 0;
     int latest_h_ = 0;
     std::array<float, 4> latest_orig_sh_{1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> latest_fg_tone_{0.0f, 0.0f, 0.0f, 0.0f};
     uint64_t latest_sequence_ = 0;
 };

@@ -50,6 +50,7 @@ struct FrackgroundFilter {
     std::vector<uint8_t> matte_upload;
     std::vector<uint8_t> normal_ao_upload;
     std::array<float, 4> orig_light_sh{1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> fg_tone_stats{0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t matte_width = 0;
     uint32_t matte_height = 0;
     uint32_t normal_ao_width = 0;
@@ -956,7 +957,8 @@ static void update_normal_ao_texture(FrackgroundFilter *filter)
         return;
 
     int w = 0, h = 0;
-    if (!filter->depth_worker->latest_normal_ao(w, h, filter->normal_ao_upload, filter->orig_light_sh))
+    if (!filter->depth_worker->latest_normal_ao(w, h, filter->normal_ao_upload, filter->orig_light_sh,
+                                                filter->fg_tone_stats))
         return;
 
     if (w <= 0 || h <= 0 || filter->normal_ao_upload.size() != static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
@@ -1325,6 +1327,14 @@ static void filter_render(void *data, gs_effect_t *)
         struct vec4 sh = {filter->orig_light_sh[0], filter->orig_light_sh[1], filter->orig_light_sh[2],
                           filter->orig_light_sh[3]};
         gs_effect_set_vec4(orig_sh_param, &sh);
+    }
+
+    gs_eparam_t *fg_tone_param = gs_effect_get_param_by_name(filter->effect, "fg_tone_stats");
+    if (fg_tone_param) {
+        struct vec4 tone = has_3d ? vec4{filter->fg_tone_stats[0], filter->fg_tone_stats[1],
+                                         filter->fg_tone_stats[2], filter->fg_tone_stats[3]}
+                                  : vec4{0.0f, 0.0f, 0.0f, 0.0f};
+        gs_effect_set_vec4(fg_tone_param, &tone);
     }
 
     gs_eparam_t *matte_param = gs_effect_get_param_by_name(filter->effect, "matte");

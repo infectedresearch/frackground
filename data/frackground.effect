@@ -10,6 +10,7 @@ uniform float use_3d_normals;
 uniform float edge_softness;
 uniform float scene_match;
 uniform float4 orig_light_sh;
+uniform float4 fg_tone_stats;
 uniform float2 matte_texel;
 uniform float2 bg_texel;
 uniform float debug_view;
@@ -123,6 +124,64 @@ float trace_3d_shadow(float2 uv, float depth_here, float2 light_xy)
 float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
 {
     float strength = scene_match;
+
+    // Sample 8 probes from the background scene (which physically sits BEHIND the person: Z < 0!)
+    float3 s0 = bg_image.Sample(linear_clamp, float2(0.18, 0.22)).rgb;
+    float3 s1 = bg_image.Sample(linear_clamp, float2(0.28, 0.48)).rgb;
+    float3 s2 = bg_image.Sample(linear_clamp, float2(0.20, 0.78)).rgb;
+    float3 s3 = bg_image.Sample(linear_clamp, float2(0.82, 0.22)).rgb;
+    float3 s4 = bg_image.Sample(linear_clamp, float2(0.75, 0.48)).rgb;
+    float3 s5 = bg_image.Sample(linear_clamp, float2(0.80, 0.78)).rgb;
+    float3 s6 = bg_image.Sample(linear_clamp, float2(0.50, 0.14)).rgb;
+    float3 s7 = bg_image.Sample(linear_clamp, float2(0.50, 0.85)).rgb;
+
+    // 8 complementary outer-frame probes from the 128x72 background texture to accurately
+    // measure the background's black floor (bg_min) and dynamic range (bg_max).
+    float3 e0 = bg_image.Sample(linear_clamp, float2(0.08, 0.10)).rgb;
+    float3 e1 = bg_image.Sample(linear_clamp, float2(0.92, 0.10)).rgb;
+    float3 e2 = bg_image.Sample(linear_clamp, float2(0.08, 0.90)).rgb;
+    float3 e3 = bg_image.Sample(linear_clamp, float2(0.92, 0.90)).rgb;
+    float3 e4 = bg_image.Sample(linear_clamp, float2(0.36, 0.10)).rgb;
+    float3 e5 = bg_image.Sample(linear_clamp, float2(0.64, 0.10)).rgb;
+    float3 e6 = bg_image.Sample(linear_clamp, float2(0.36, 0.90)).rgb;
+    float3 e7 = bg_image.Sample(linear_clamp, float2(0.64, 0.90)).rgb;
+
+    float3 bg_min_rgb = s0;
+    float bg_min_l = rgb_luma(s0);
+    float bg_max_l = bg_min_l;
+    float tl;
+    tl = rgb_luma(s1); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = s1; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s2); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = s2; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s3); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = s3; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s4); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = s4; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s5); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = s5; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s6); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = s6; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s7); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = s7; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e0); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = e0; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e1); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = e1; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e2); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = e2; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e3); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = e3; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e4); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = e4; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e5); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = e5; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e6); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = e6; } bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e7); if (tl < bg_min_l) { bg_min_l = tl; bg_min_rgb = e7; } bg_max_l = max(bg_max_l, tl);
+
+    // Pre-PBR Nuke-style black-point match: if the camera has a lifted/washed-out black
+    // pedestal (e.g. Limited-range HDMI decoded as Full, or flat log/cine profile) compared
+    // to the background's shadows, pull the pedestal down BEFORE linear PBR so dark clothing
+    // enters PBR as true physical black albedo instead of gray!
+    bool has_tone_stats = fg_tone_stats.w > 0.01;
+    float3 fg_ped = min(fg_tone_stats.rgb, float3(0.14, 0.14, 0.14));
+    float fg_black_l = rgb_luma(fg_tone_stats.rgb);
+    float3 target_floor = lerp(float3(bg_min_l, bg_min_l, bg_min_l), bg_min_rgb, 0.20);
+    if (has_tone_stats) {
+        // Protect bright-only scenes (e.g. white shirt with no darks) from false black crush
+        float has_darks = 1.0 - smoothstep(0.12, 0.22, fg_black_l);
+        float pull_amt = saturate(strength * 1.6) * has_darks;
+        float3 sub = max(fg_ped - target_floor, float3(0.0, 0.0, 0.0)) * pull_amt;
+        fg_srgb = saturate((fg_srgb - sub) / max(float3(1.0, 1.0, 1.0) - sub, float3(0.55, 0.55, 0.55)));
+    }
+
     float3 fg_lin = srgb_to_lin(fg_srgb);
 
     // Unpack 3D normal (Nx, Ny -> reconstruct Nz), 3D Depth, and 3D Depth AO
@@ -138,15 +197,14 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
         ao = nao.a;
     }
 
-    // Sample 8 probes from the background scene (which physically sits BEHIND the person: Z < 0!)
-    float3 c0 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.18, 0.22)).rgb);
-    float3 c1 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.28, 0.48)).rgb);
-    float3 c2 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.20, 0.78)).rgb);
-    float3 c3 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.82, 0.22)).rgb);
-    float3 c4 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.75, 0.48)).rgb);
-    float3 c5 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.80, 0.78)).rgb);
-    float3 c6 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.50, 0.14)).rgb);
-    float3 c7 = srgb_to_lin(bg_image.Sample(linear_clamp, float2(0.50, 0.85)).rgb);
+    float3 c0 = srgb_to_lin(s0);
+    float3 c1 = srgb_to_lin(s1);
+    float3 c2 = srgb_to_lin(s2);
+    float3 c3 = srgb_to_lin(s3);
+    float3 c4 = srgb_to_lin(s4);
+    float3 c5 = srgb_to_lin(s5);
+    float3 c6 = srgb_to_lin(s6);
+    float3 c7 = srgb_to_lin(s7);
 
     // True back-hemisphere light vectors (negative Z = behind subject!):
     // A lamp behind your head illuminates grazing side/back-facing normals (ear, hair,
@@ -263,7 +321,39 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
     float wrap_mask = max(edge_band, hair_translucency * 1.4);
     float3 wrap_lin = bg_local_lin * (wrap_mask * local_bright * 0.34 * strength);
 
-    return lin_to_srgb(lit_diffuse + lit_rim + wrap_lin);
+    float3 out_srgb = lin_to_srgb(lit_diffuse + lit_rim + wrap_lin);
+
+    // Post-PBR atmospheric black-floor lift (only for hazy/foggy backgrounds brighter than
+    // the camera's black floor) + adaptive contrast/clarity match so a flat/hazy camera
+    // feed automatically matches the crisp dynamic range of a high-contrast background.
+    if (has_tone_stats) {
+        float lift_amt = saturate(strength * 0.65);
+        float3 lift = min(max(target_floor - fg_ped, float3(0.0, 0.0, 0.0)) * lift_amt,
+                          float3(0.08, 0.08, 0.08));
+        out_srgb = out_srgb * (float3(1.0, 1.0, 1.0) - lift) + lift;
+
+        float fg_span = max(fg_tone_stats.w - fg_black_l, 0.18);
+        float bg_span = max(bg_max_l - bg_min_l, 0.18);
+        float span_ratio = clamp(bg_span / fg_span, 0.94, 1.32);
+        float c_str = saturate(strength * 1.4);
+        float pivot = bg_min_l + 0.015;
+        float gain = 1.0 + (span_ratio - 1.0) * (0.50 * c_str);
+        float3 pivot3 = float3(pivot, pivot, pivot);
+        float3 stretched = pivot3 + (out_srgb - pivot3) * gain;
+
+        // Filmic soft-shoulder rolloff above 0.78 so bright skin highlights never clip
+        float3 knee = float3(0.78, 0.78, 0.78);
+        float3 over = max(stretched - knee, float3(0.0, 0.0, 0.0));
+        float3 rolled = knee + float3(0.22, 0.22, 0.22) * (over / (over + float3(0.22, 0.22, 0.22)));
+        out_srgb = lerp(saturate(stretched), rolled, step(knee, stretched));
+
+        // Gentle clarity S-curve when background has wider contrast than foreground
+        float s_amt = clamp((bg_span - fg_span) * 0.75, 0.0, 0.20) * c_str;
+        float3 s_curve = out_srgb * out_srgb * (float3(3.0, 3.0, 3.0) - 2.0 * out_srgb);
+        out_srgb = lerp(out_srgb, s_curve, s_amt);
+    }
+
+    return out_srgb;
 }
 
 float4 PSDraw(VertOut v) : TARGET

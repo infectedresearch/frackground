@@ -6,10 +6,7 @@ uniform float test_matte_strength;
 uniform float use_model_matte;
 uniform float use_bg_relight;
 uniform float edge_softness;
-uniform float light_wrap;
-uniform float color_match;
-uniform float light_spill;
-uniform float compare_split;
+uniform float scene_match;
 uniform float2 matte_texel;
 uniform float2 bg_texel;
 uniform float debug_view;
@@ -58,11 +55,12 @@ float3 sample_bg_blur(float2 uv)
     return sum;
 }
 
-float3 apply_scene_relight(float3 fg_color, float matte_alpha, float2 uv)
+float3 apply_scene_match(float3 fg_color, float matte_alpha, float2 uv)
 {
     float3 color = fg_color;
+    float strength = scene_match;
 
-    // 4x3 coarse environment probe across the live 128x72 background texture
+    // 4x3 coarse environment probe across the auto-detected 128x72 background
     float3 s00 = bg_image.Sample(linear_clamp, float2(0.15, 0.20)).rgb;
     float3 s10 = bg_image.Sample(linear_clamp, float2(0.38, 0.20)).rgb;
     float3 s20 = bg_image.Sample(linear_clamp, float2(0.62, 0.20)).rgb;
@@ -80,10 +78,8 @@ float3 apply_scene_relight(float3 fg_color, float matte_alpha, float2 uv)
 
     float3 bg_left  = (s00 + s10 + s01 + s11 + s02 + s12) * (1.0 / 6.0);
     float3 bg_right = (s20 + s30 + s21 + s31 + s22 + s32) * (1.0 / 6.0);
-    float3 bg_top   = (s00 + s10 + s20 + s30) * 0.25;
     float3 bg_avg   = (bg_left + bg_right) * 0.5;
 
-    // Darkest ambient sample for black-floor harmony
     float3 bg_min = s00;
     float min_l = rgb_luma(s00);
     float l;
@@ -99,77 +95,56 @@ float3 apply_scene_relight(float3 fg_color, float matte_alpha, float2 uv)
     l = rgb_luma(s22); if (l < min_l) { min_l = l; bg_min = s22; }
     l = rgb_luma(s32); if (l < min_l) { min_l = l; bg_min = s32; }
 
-    // 1. Ambient color temperature, exposure, and shadow black-floor harmony
-    if (color_match > 0.001) {
-        float fg_l = rgb_luma(color);
-        float bg_avg_l = max(rgb_luma(bg_avg), 0.08);
-        float3 bg_tint = clamp(bg_avg / bg_avg_l, float3(0.60, 0.60, 0.60), float3(1.40, 1.40, 1.40));
-        float shadow_w = 1.0 - smoothstep(0.32, 0.90, fg_l);
-        color *= lerp(float3(1.0, 1.0, 1.0), bg_tint, 0.42 * color_match * shadow_w);
+    // 1. Filmic midtone exposure match: pulls overly bright studio lighting
+    // naturally into dim cozy rooms (or lifts slightly in bright scenes).
+    float bg_avg_l = max(rgb_luma(bg_avg), 0.04);
+    float gamma = clamp(pow(0.26 / bg_avg_l, 0.32), 0.82, 1.48);
+    float gamma_eff = lerp(1.0, gamma, strength);
+    color = pow(max(color, float3(0.0001, 0.0001, 0.0001)), float3(gamma_eff, gamma_eff, gamma_eff));
 
-        float exp_ratio = clamp(pow(bg_avg_l / 0.22, 0.28), 0.80, 1.10);
-        color *= lerp(1.0, exp_ratio, color_match);
+    // 2. Smooth directional ambient color harmony (warm left <-> cool right)
+    float left_l  = max(rgb_luma(bg_left), 0.04);
+    float right_l = max(rgb_luma(bg_right), 0.04);
+    float3 left_tint  = clamp(bg_left / left_l,   float3(0.55, 0.55, 0.55), float3(1.45, 1.45, 1.45));
+    float3 right_tint = clamp(bg_right / right_l, float3(0.55, 0.55, 0.55), float3(1.45, 1.45, 1.45));
 
-        float3 toe = bg_min * (0.35 * color_match);
-        color += toe * (1.0 - smoothstep(0.0, 0.25, fg_l));
-    }
+    float side_t = smoothstep(0.28, 0.68, uv.x);
+    float3 local_tint = lerp(left_tint, right_tint, side_t);
+    float side_rel = lerp(left_l, right_l, side_t) / bg_avg_l;
+    float side_gain = clamp(pow(max(side_rel, 0.05), 0.22), 0.85, 1.15);
 
-    // Wide matte ring shared by 2.5D directional light spill and optical light wrap
-    if (light_spill > 0.001 || light_wrap > 0.001) {
-        float2 d1 = matte_texel * 7.0;
-        float2 d2 = matte_texel * 14.0;
+    float fg_l = rgb_luma(color);
+    float tint_w = (1.0 - smoothstep(0.55, 0.98, fg_l) * 0.55) * (0.55 * strength);
+    color *= lerp(float3(1.0, 1.0, 1.0), local_tint, tint_w);
+    color *= lerp(1.0, side_gain, 0.65 * strength);
 
-        float mr1 = matte.Sample(linear_clamp, uv + float2( d1.x,  0.0)).r;
-        float ml1 = matte.Sample(linear_clamp, uv + float2(-d1.x,  0.0)).r;
-        float md1 = matte.Sample(linear_clamp, uv + float2( 0.0,  d1.y)).r;
-        float mu1 = matte.Sample(linear_clamp, uv + float2( 0.0, -d1.y)).r;
+    // 3. Subtle shadow black-floor match so dark clothes sit inside room blacks
+    float3 toe = bg_min * (0.45 * strength);
+    color += toe * (1.0 - smoothstep(0.0, 0.22, fg_l));
 
-        float mtr = matte.Sample(linear_clamp, uv + float2( d1.x, -d1.y)).r;
-        float mtl = matte.Sample(linear_clamp, uv + float2(-d1.x, -d1.y)).r;
-        float mbr = matte.Sample(linear_clamp, uv + float2( d1.x,  d1.y)).r;
-        float mbl = matte.Sample(linear_clamp, uv + float2(-d1.x,  d1.y)).r;
+    // 4. Strict bright-only optical light wrap (ONLY blooms where local
+    // background behind the edge is genuinely bright; zero halo over dark areas)
+    float2 d1 = matte_texel * 6.0;
+    float2 d2 = matte_texel * 12.0;
+    float inner_alpha =
+        (matte.Sample(linear_clamp, uv + float2( d1.x,  0.0)).r +
+         matte.Sample(linear_clamp, uv + float2(-d1.x,  0.0)).r +
+         matte.Sample(linear_clamp, uv + float2( 0.0,  d1.y)).r +
+         matte.Sample(linear_clamp, uv + float2( 0.0, -d1.y)).r +
+         matte.Sample(linear_clamp, uv + float2( d1.x,  d1.y)).r +
+         matte.Sample(linear_clamp, uv + float2(-d1.x,  d1.y)).r +
+         matte.Sample(linear_clamp, uv + float2( d1.x, -d1.y)).r +
+         matte.Sample(linear_clamp, uv + float2(-d1.x, -d1.y)).r +
+         (matte.Sample(linear_clamp, uv + float2( d2.x,  0.0)).r +
+          matte.Sample(linear_clamp, uv + float2(-d2.x,  0.0)).r +
+          matte.Sample(linear_clamp, uv + float2( 0.0,  d2.y)).r +
+          matte.Sample(linear_clamp, uv + float2( 0.0, -d2.y)).r) * 0.5) * 0.1;
 
-        float mr2 = matte.Sample(linear_clamp, uv + float2( d2.x,  0.0)).r;
-        float ml2 = matte.Sample(linear_clamp, uv + float2(-d2.x,  0.0)).r;
-        float md2 = matte.Sample(linear_clamp, uv + float2( 0.0,  d2.y)).r;
-        float mu2 = matte.Sample(linear_clamp, uv + float2( 0.0, -d2.y)).r;
-
-        // 2. Live directional interactive light spill (oil lamp / fireplace / passing lights)
-        if (light_spill > 0.001) {
-            float gx = (mr1 + mr2 * 0.7 + (mtr + mbr) * 0.5) - (ml1 + ml2 * 0.7 + (mtl + mbl) * 0.5);
-            float gy = (md1 + md2 * 0.7 + (mbr + mbl) * 0.5) - (mu1 + mu2 * 0.7 + (mtr + mtl) * 0.5);
-
-            float nx_left  = saturate( gx * 0.85);
-            float nx_right = saturate(-gx * 0.85);
-            float ny_top   = saturate( gy * 0.85);
-
-            float left_broad  = smoothstep(0.65, 0.22, uv.x) * 0.22;
-            float right_broad = smoothstep(0.35, 0.78, uv.x) * 0.22;
-
-            float w_left  = saturate(nx_left  + left_broad);
-            float w_right = saturate(nx_right + right_broad);
-            float w_top   = ny_top * 0.65;
-
-            float3 dir_light = bg_left * w_left + bg_right * w_right + bg_top * w_top;
-            float rim_mask = saturate(nx_left + nx_right + ny_top * 0.5);
-            float3 spill_add = color * dir_light * (0.55 * light_spill) +
-                               dir_light * (rim_mask * 0.14 * light_spill);
-            color += spill_add * (1.0 - color * 0.65);
-        }
-
-        // 3. Hollywood optical light wrap (only bright background pixels bloom inward)
-        if (light_wrap > 0.001) {
-            float inner_alpha = (mr1 + ml1 + md1 + mu1 + mtr + mtl + mbr + mbl +
-                                 (mr2 + ml2 + md2 + mu2) * 0.5) * 0.1;
-            float edge_band = saturate((matte_alpha - inner_alpha) * 2.4);
-            edge_band = max(edge_band, (1.0 - smoothstep(0.40, 0.95, matte_alpha)) * matte_alpha);
-
-            float3 bg_soft = sample_bg_blur(uv);
-            float bg_bright = smoothstep(0.12, 0.72, rgb_luma(bg_soft));
-            float3 wrap = bg_soft * (edge_band * bg_bright * (0.65 * light_wrap));
-            color += (1.0 - color) * wrap;
-        }
-    }
+    float edge_band = saturate((matte_alpha - inner_alpha) * 2.2);
+    float3 bg_soft = sample_bg_blur(uv);
+    float bg_bright = smoothstep(0.28, 0.85, rgb_luma(bg_soft));
+    float3 wrap = bg_soft * (edge_band * bg_bright * (0.55 * strength));
+    color += (1.0 - color) * wrap;
 
     return saturate(color);
 }
@@ -226,13 +201,8 @@ float4 PSDraw(VertOut v) : TARGET
             }
         }
 
-        // Optional live scene relighting (right half only when compare_split is enabled)
-        if (use_bg_relight > 0.5 && matte_alpha > 0.005) {
-            if (compare_split <= 0.5 || v.uv.x >= 0.5)
-                color.rgb = apply_scene_relight(color.rgb, matte_alpha, v.uv);
-            if (compare_split > 0.5 && abs(v.uv.x - 0.5) < matte_texel.x * 1.2)
-                return float4(1.0, 1.0, 1.0, 1.0);
-        }
+        if (use_bg_relight > 0.5 && scene_match > 0.001 && matte_alpha > 0.005)
+            color.rgb = apply_scene_match(color.rgb, matte_alpha, v.uv);
 
         color.a *= matte_alpha;
     } else if (test_matte_strength > 0.001) {

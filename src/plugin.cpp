@@ -41,7 +41,6 @@ struct FrackgroundFilter {
     gs_texture_t *matte_texture = nullptr;
     std::unique_ptr<InferenceWorker> inference_worker;
     std::string model_path;
-    std::string bg_source_name;
     ModelRuntimeConfig model_config;
     std::vector<uint8_t> matte_upload;
     uint32_t matte_width = 0;
@@ -58,12 +57,9 @@ struct FrackgroundFilter {
     float test_matte_strength = 0.0f;
     float foreground_protection = 0.75f;
     float edge_softness = 0.08f;
-    float light_wrap = 0.45f;
-    float color_match = 0.40f;
-    float light_spill = 0.45f;
+    float scene_match = 0.50f;
     float temporal_smoothing = 0.0f;
     bool prefer_cuda = true;
-    bool compare_split = false;
     bool debug_view = false;
     bool logged_model_ready = false;
     bool logged_first_submit = false;
@@ -415,27 +411,7 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->test_matte_strength = 0.0f;
     filter->foreground_protection = 0.0f;
     filter->edge_softness = static_cast<float>(obs_data_get_double(settings, "edge_softness"));
-    filter->light_wrap = std::clamp(static_cast<float>(obs_data_get_double(settings, "light_wrap")), 0.0f, 1.0f);
-    filter->color_match = std::clamp(static_cast<float>(obs_data_get_double(settings, "color_match")), 0.0f, 1.0f);
-    filter->light_spill = std::clamp(static_cast<float>(obs_data_get_double(settings, "light_spill")), 0.0f, 1.0f);
-    filter->compare_split = obs_data_get_bool(settings, "compare_split");
-
-    const std::string new_bg_name = obs_data_get_string(settings, "bg_source");
-    if (new_bg_name != filter->bg_source_name) {
-        filter->bg_source_name = new_bg_name;
-        if (filter->bg_weak_source) {
-            obs_weak_source_release(filter->bg_weak_source);
-            filter->bg_weak_source = nullptr;
-        }
-        filter->bg_resolve_cooldown = 0;
-        if (!filter->bg_source_name.empty()) {
-            obs_source_t *bg = obs_get_source_by_name(filter->bg_source_name.c_str());
-            if (bg) {
-                filter->bg_weak_source = obs_source_get_weak_source(bg);
-                obs_source_release(bg);
-            }
-        }
-    }
+    filter->scene_match = std::clamp(static_cast<float>(obs_data_get_double(settings, "scene_match")), 0.0f, 1.0f);
     const std::string subject = obs_data_get_string(settings, "subject");
     const bool dog_mode = subject == "dog";
     std::string quality = obs_data_get_string(settings, "quality");
@@ -838,13 +814,8 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
                  frame->height, output_width, output_height);
             filter->logged_first_submit = true;
         }
-        // Keep the matte locked 1:1 with the outgoing camera frame whenever CUDA
-        // inference is fast enough to stay realtime, eliminating motion lag.
-        if (filter->inference_worker->using_cuda()) {
-            const int last_ms = filter->inference_worker->last_inference_ms();
-            if (last_ms > 0 && last_ms <= 26)
-                filter->inference_worker->wait_for_submit(submit_id, 30);
-        }
+        // Never block inside filter_video: libobs holds source->filter_mutex
+        // across filter_video, so blocking here stalls OBS's graphics thread.
         maybe_adapt_inference_size(filter);
         filter->raw_frame_grace = 120;
     } else if (!filter->logged_submit_dropped) {
@@ -995,66 +966,109 @@ static void filter_defaults(obs_data_t *settings)
     obs_data_set_default_string(settings, "subject", "human");
     obs_data_set_default_string(settings, "quality", "high");
     obs_data_set_default_double(settings, "edge_softness", 0.08);
-    obs_data_set_default_string(settings, "bg_source", "");
-    obs_data_set_default_double(settings, "light_wrap", 0.45);
-    obs_data_set_default_double(settings, "color_match", 0.40);
-    obs_data_set_default_double(settings, "light_spill", 0.45);
-    obs_data_set_default_bool(settings, "compare_split", false);
+    obs_data_set_default_double(settings, "scene_match", 0.50);
     obs_data_set_default_bool(settings, "debug_view", false);
     obs_data_set_default_string(settings, "runtime_status", "Starting...");
     obs_data_set_default_string(settings, "runtime_status_tip", "Hover after the filter has run for a moment.");
 }
 
-struct BgEnumContext {
+struct AutoBgItemCtx {
     obs_source_t *parent = nullptr;
     obs_source_t *target = nullptr;
-    std::vector<std::string> names;
+    obs_source_t *candidate = nullptr;
+    bool found_self = false;
 };
 
-static bool enum_bg_sources(void *param, obs_source_t *source)
+static bool enum_scene_items_for_bg(obs_scene_t *, obs_sceneitem_t *item, void *param)
 {
-    auto *ctx = static_cast<BgEnumContext *>(param);
-    if (!source || source == ctx->parent || source == ctx->target)
+    auto *ctx = static_cast<AutoBgItemCtx *>(param);
+    if (!item || !obs_sceneitem_visible(item))
         return true;
 
-    const uint32_t flags = obs_source_get_output_flags(source);
-    if ((flags & OBS_SOURCE_VIDEO) == 0)
+    obs_source_t *src = obs_sceneitem_get_source(item);
+    if (!src)
         return true;
 
-    const char *name = obs_source_get_name(source);
-    if (name && name[0] != '\0')
-        ctx->names.emplace_back(name);
+    if (src == ctx->parent || src == ctx->target) {
+        ctx->found_self = true;
+        return false; // Stop: items are enumerated bottom-to-top, so candidate is directly behind us.
+    }
+
+    // Only consider real video inputs (images, media, captures, browsers) to avoid nested-scene cycles.
+    if (obs_source_get_type(src) == OBS_SOURCE_TYPE_INPUT &&
+        (obs_source_get_output_flags(src) & OBS_SOURCE_VIDEO) != 0 &&
+        obs_source_get_width(src) > 0 && obs_source_get_height(src) > 0) {
+        ctx->candidate = src;
+    }
     return true;
 }
 
-static gs_texture_t *render_bg_for_relight(FrackgroundFilter *filter, obs_source_t *target)
+struct AutoBgSceneCtx {
+    obs_source_t *parent = nullptr;
+    obs_source_t *target = nullptr;
+    obs_weak_source_t *result = nullptr;
+};
+
+static bool enum_scenes_for_bg(void *param, obs_source_t *scene_src)
 {
-    if (filter->bg_source_name.empty() || filter->rendering_bg)
-        return nullptr;
+    auto *ctx = static_cast<AutoBgSceneCtx *>(param);
+    if (!scene_src || !obs_source_showing(scene_src))
+        return true;
 
-    if (filter->light_wrap <= 0.001f && filter->color_match <= 0.001f && filter->light_spill <= 0.001f)
-        return nullptr;
+    obs_scene_t *scene = obs_scene_from_source(scene_src);
+    if (!scene)
+        return true;
 
-    obs_source_t *bg = filter->bg_weak_source ? obs_weak_source_get_source(filter->bg_weak_source) : nullptr;
-    if (!bg) {
+    AutoBgItemCtx item_ctx;
+    item_ctx.parent = ctx->parent;
+    item_ctx.target = ctx->target;
+    obs_scene_enum_items(scene, enum_scene_items_for_bg, &item_ctx);
+    if (item_ctx.found_self && item_ctx.candidate) {
+        ctx->result = obs_source_get_weak_source(item_ctx.candidate);
+        return false;
+    }
+    return true;
+}
+
+static void filter_tick(void *data, float)
+{
+    auto *filter = static_cast<FrackgroundFilter *>(data);
+    if (!filter || !filter->source)
+        return;
+
+    if (filter->scene_match <= 0.001f) {
         if (filter->bg_weak_source) {
             obs_weak_source_release(filter->bg_weak_source);
             filter->bg_weak_source = nullptr;
         }
-        if (filter->bg_resolve_cooldown <= 0) {
-            filter->bg_resolve_cooldown = 30;
-            bg = obs_get_source_by_name(filter->bg_source_name.c_str());
-            if (bg)
-                filter->bg_weak_source = obs_source_get_weak_source(bg);
-        } else {
-            --filter->bg_resolve_cooldown;
-        }
+        return;
     }
 
-    if (!bg)
+    if (filter->bg_resolve_cooldown > 0 && filter->bg_weak_source) {
+        --filter->bg_resolve_cooldown;
+        return;
+    }
+
+    filter->bg_resolve_cooldown = 30;
+    AutoBgSceneCtx scene_ctx;
+    scene_ctx.parent = obs_filter_get_parent(filter->source);
+    scene_ctx.target = obs_filter_get_target(filter->source);
+    obs_enum_scenes(enum_scenes_for_bg, &scene_ctx);
+    if (filter->bg_weak_source)
+        obs_weak_source_release(filter->bg_weak_source);
+    filter->bg_weak_source = scene_ctx.result;
+}
+
+static gs_texture_t *render_bg_for_relight(FrackgroundFilter *filter, obs_source_t *target)
+{
+    if (filter->scene_match <= 0.001f || filter->rendering_bg)
         return nullptr;
 
     obs_source_t *parent = obs_filter_get_parent(filter->source);
+    obs_source_t *bg = filter->bg_weak_source ? obs_weak_source_get_source(filter->bg_weak_source) : nullptr;
+    if (!bg)
+        return nullptr;
+
     if (bg == target || bg == parent) {
         obs_source_release(bg);
         return nullptr;
@@ -1119,24 +1133,7 @@ static obs_properties_t *filter_properties(void *data)
 
     obs_properties_add_float_slider(props, "edge_softness", obs_module_text("EdgeSoftness"), 0.0, 1.0,
                                      0.01);
-
-    obs_property_t *bg_list = obs_properties_add_list(props, "bg_source", obs_module_text("BackgroundSource"),
-                                                      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-    obs_property_list_add_string(bg_list, obs_module_text("BackgroundSourceNone"), "");
-    BgEnumContext bg_ctx;
-    if (filter && filter->source) {
-        bg_ctx.parent = obs_filter_get_parent(filter->source);
-        bg_ctx.target = obs_filter_get_target(filter->source);
-    }
-    obs_enum_sources(enum_bg_sources, &bg_ctx);
-    std::ranges::sort(bg_ctx.names);
-    for (const auto &name : bg_ctx.names)
-        obs_property_list_add_string(bg_list, name.c_str(), name.c_str());
-
-    obs_properties_add_float_slider(props, "light_wrap", obs_module_text("LightWrap"), 0.0, 1.0, 0.01);
-    obs_properties_add_float_slider(props, "color_match", obs_module_text("ColorMatch"), 0.0, 1.0, 0.01);
-    obs_properties_add_float_slider(props, "light_spill", obs_module_text("LightSpill"), 0.0, 1.0, 0.01);
-    obs_properties_add_bool(props, "compare_split", obs_module_text("CompareSplit"));
+    obs_properties_add_float_slider(props, "scene_match", obs_module_text("SceneMatch"), 0.0, 1.0, 0.01);
 
     obs_property_t *status = obs_properties_add_text(props, "runtime_status", obs_module_text("Status"),
                                                      OBS_TEXT_INFO);
@@ -1191,21 +1188,9 @@ static void filter_render(void *data, gs_effect_t *)
     if (edge_softness)
         gs_effect_set_float(edge_softness, filter->edge_softness);
 
-    gs_eparam_t *light_wrap = gs_effect_get_param_by_name(filter->effect, "light_wrap");
-    if (light_wrap)
-        gs_effect_set_float(light_wrap, filter->light_wrap);
-
-    gs_eparam_t *color_match = gs_effect_get_param_by_name(filter->effect, "color_match");
-    if (color_match)
-        gs_effect_set_float(color_match, filter->color_match);
-
-    gs_eparam_t *light_spill = gs_effect_get_param_by_name(filter->effect, "light_spill");
-    if (light_spill)
-        gs_effect_set_float(light_spill, filter->light_spill);
-
-    gs_eparam_t *compare_split = gs_effect_get_param_by_name(filter->effect, "compare_split");
-    if (compare_split)
-        gs_effect_set_float(compare_split, filter->compare_split ? 1.0f : 0.0f);
+    gs_eparam_t *scene_match = gs_effect_get_param_by_name(filter->effect, "scene_match");
+    if (scene_match)
+        gs_effect_set_float(scene_match, filter->scene_match);
 
     gs_eparam_t *debug_view = gs_effect_get_param_by_name(filter->effect, "debug_view");
     if (debug_view)
@@ -1265,6 +1250,7 @@ bool obs_module_load(void)
     info.get_defaults = filter_defaults;
     info.get_properties = filter_properties;
     info.filter_video = filter_video;
+    info.video_tick = filter_tick;
     info.video_render = filter_render;
 
     obs_register_source(&info);

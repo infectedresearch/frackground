@@ -2,10 +2,13 @@
 
 ## v0.1.0-alpha.3
 
-Realtime NVIDIA path for human matting, with honest GPU status and automatic resolution step-down.
+Realtime NVIDIA path for human matting, with upright video fix, clean hair/fur edges, zero-lag motion tracking, honest GPU status, and automatic resolution step-down.
 
-- BGR3 cameras (e.g. Sony via V4L2), CUDA IoBinding, conversion off the OBS video thread.
-- Default 720p matte; drops toward 540p/360p/288p if inference is too slow.
+- Fix upside-down video output in `frackground.effect` and honor `obs_source_frame::flip` for raw camera sources.
+- Remove the `hold_foreground` + `dilate_separable` feedback loop that created a smoky aura around subjects and slow background trails when moving.
+- Bundle `rvm_resnet50_fp16.onnx` (`High (ResNet50)` quality option alongside `Fast (MobileNetV3)`) for dramatically cleaner hats, glasses, and bright-background subjects, paired with GPU-side edge spill suppression and clean alpha floor/ceiling suppression.
+- Fast multithreaded NV12 and BGR3 -> FP16 paths off the OBS video thread, CUDA IoBinding (4x lighter R8 matte readback), and 1:1 frame-matte sync on fast CUDA GPUs so fast head/hand movement stays locked to the mask.
+- Default 720p matte; drops toward 540p/360p/288p only under sustained load and automatically steps back up to 720p when GPU headroom returns.
 - Filter status shows GPU/CPU, quality tier, and GPU load. CPU is not realtime.
 - Work around Arch onnxruntime-cuda missing cuDNN `NEEDED` so CUDA does not silently fall back.
 - Rebuild after onnxruntime upgrades (`VERS_*` symbol nodes).

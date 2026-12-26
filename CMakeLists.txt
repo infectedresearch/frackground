@@ -54,6 +54,11 @@ install(FILES models/rvm_mobilenetv3_fp16.onnx
   DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
 )
 
+install(FILES models/rvm_resnet50_fp16.onnx
+  OPTIONAL
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
+)
+
 install(FILES models/MaskRCNN-12-int8.onnx
   OPTIONAL
   DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"

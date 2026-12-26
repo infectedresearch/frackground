@@ -27,7 +27,7 @@ VertOut VSDefault(VertData v)
 {
     VertOut o;
     o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
-    o.uv = float2(v.uv.x, 1.0 - v.uv.y);
+    o.uv = v.uv;
     return o;
 }
 
@@ -52,6 +52,37 @@ float4 PSDraw(VertOut v) : TARGET
             softened *= 0.2;
             matte_alpha = lerp(matte_alpha, softened, edge_softness);
         }
+
+        // Pull pure interior foreground color into semi-transparent edge pixels
+        // on the GPU so background highlights/shadows do not bleed into fringes.
+        if (matte_alpha > 0.01 && matte_alpha < 0.85) {
+            float2 step_uv = matte_texel * 2.0;
+            float2 uv_r = v.uv + float2(step_uv.x, 0.0);
+            float2 uv_l = v.uv - float2(step_uv.x, 0.0);
+            float2 uv_d = v.uv + float2(0.0, step_uv.y);
+            float2 uv_u = v.uv - float2(0.0, step_uv.y);
+
+            float ar = matte.Sample(linear_clamp, uv_r).r;
+            float al = matte.Sample(linear_clamp, uv_l).r;
+            float ad = matte.Sample(linear_clamp, uv_d).r;
+            float au = matte.Sample(linear_clamp, uv_u).r;
+
+            float wr = ar * ar * ar;
+            float wl = al * al * al;
+            float wd = ad * ad * ad;
+            float wu = au * au * au;
+            float w_sum = wr + wl + wd + wu;
+
+            if (w_sum > 0.05) {
+                float3 interior = (image.Sample(linear_clamp, uv_r).rgb * wr +
+                                   image.Sample(linear_clamp, uv_l).rgb * wl +
+                                   image.Sample(linear_clamp, uv_d).rgb * wd +
+                                   image.Sample(linear_clamp, uv_u).rgb * wu) / w_sum;
+                float edge_blend = smoothstep(0.05, 0.85, matte_alpha);
+                color.rgb = lerp(interior, color.rgb, edge_blend);
+            }
+        }
+
         color.a *= matte_alpha;
     } else if (test_matte_strength > 0.001) {
         float2 centered = (v.uv - float2(0.5, 0.5)) / float2(0.34, 0.46);

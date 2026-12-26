@@ -25,6 +25,8 @@ struct MatteFrameResult {
     int width = 0;
     int height = 0;
     std::vector<float> alpha;
+    // When non-empty, cleaned R8 alpha packed directly from RVM pha.
+    std::vector<uint8_t> alpha_u8;
 };
 
 using RvmFrameResult = MatteFrameResult;

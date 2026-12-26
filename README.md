@@ -62,7 +62,7 @@ bash scripts/download-rvm-models.sh
 bash scripts/download-maskrcnn-models.sh
 ```
 
-This downloads the RobustVideoMatting MobileNetV3 FP16 ONNX model and the Mask R-CNN INT8 ONNX model into `models/`. If present, the models are installed beside the plugin and selected internally by the Human/Dog subject mode. Release packaging downloads both models before staging the artifact so they are bundled with the installed plugin.
+This downloads the RobustVideoMatting FP16 ONNX models (`rvm_resnet50_fp16.onnx` for High quality and `rvm_mobilenetv3_fp16.onnx` for Fast) and the Mask R-CNN INT8 ONNX model into `models/`. If present, the models are installed beside the plugin and selected internally by the Human/Dog subject and Quality settings. Release packaging downloads all models before staging the artifact so they are bundled with the installed plugin.
 
 ## Local Install
 
@@ -91,11 +91,12 @@ Restart OBS, add the `Frackground Background Removal` filter to a video source, 
 
 ## Ready-To-Test Defaults
 
-- Model: `rvm_mobilenetv3_fp16.onnx` installed beside the plugin.
+- Models: `rvm_resnet50_fp16.onnx` (`High`) and `rvm_mobilenetv3_fp16.onnx` (`Fast`) installed beside the plugin.
 - Dog segmentation model: `MaskRCNN-12-int8.onnx` installed beside the plugin.
 - Subject: `Human` by default; switch to `Dog` for dog masks.
+- Quality: `High (ResNet50)` by default (switch to `Fast (MobileNetV3)` on mid-range GPUs).
 - Backend: prefer CUDA, fall back to CPU if CUDA is unavailable.
-- Edge softness: `0.35`.
+- Edge softness: `0.08`.
 - Debug view: off.
 
 Dog mode is instance-segmentation based rather than true video matting. It should preserve dog-shaped foregrounds better than coarse semantic segmentation, but fur/edge quality is still expected to be harder than RVM human hair/face matting.
@@ -107,6 +108,7 @@ The raw frame path supports these OBS video formats:
 - `RGBA`
 - `BGRA`
 - `BGRX`
+- `BGR3`
 - `NV12`
 - `I420`
 - `I40A`

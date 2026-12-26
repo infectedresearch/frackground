@@ -26,11 +26,15 @@ public:
     void start();
     void stop();
     void configure(std::string model_path, bool prefer_cuda, ModelRuntimeConfig config);
-    bool submit_frame(std::vector<float> rgb_chw, int width, int height, float downsample_ratio);
-    bool submit_frame_fp16(std::vector<uint16_t> rgb_chw_fp16, int width, int height, float downsample_ratio);
-    bool submit_bgr3(std::vector<uint8_t> packed_bgr, int width, int height, float downsample_ratio);
+    uint64_t submit_frame(std::vector<float> rgb_chw, int width, int height, float downsample_ratio);
+    uint64_t submit_frame_fp16(std::vector<uint16_t> rgb_chw_fp16, int width, int height, float downsample_ratio);
+    uint64_t submit_bgr3(std::vector<uint8_t> packed_bgr, int width, int height, float downsample_ratio);
+    uint64_t submit_nv12(std::vector<uint8_t> y_plane, std::vector<uint8_t> uv_plane, int src_width, int src_height,
+                         bool full_range, bool flip, int dst_width, int dst_height, float downsample_ratio);
+    bool wait_for_submit(uint64_t submit_id, int timeout_ms);
     bool latest_matte(MatteFrameResult &result) const;
     bool latest_matte_u8(int &width, int &height, std::vector<uint8_t> &alpha) const;
+    bool latest_matte_bytes(int &width, int &height, std::vector<uint8_t> &bytes, bool &is_rgba) const;
     uint64_t latest_matte_sequence() const;
 
     [[nodiscard]] std::string status() const;
@@ -50,6 +54,7 @@ private:
     MaskRcnnModelAdapter maskrcnn_adapter_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
+    std::condition_variable done_condition_;
     std::thread thread_;
     std::string model_path_;
     std::string status_;
@@ -57,12 +62,23 @@ private:
     std::vector<float> pending_rgb_chw_;
     std::vector<uint16_t> pending_rgb_fp16_;
     std::vector<uint8_t> pending_bgr3_;
+    std::vector<uint8_t> pending_nv12_y_;
+    std::vector<uint8_t> pending_nv12_uv_;
+    int pending_nv12_src_width_ = 0;
+    int pending_nv12_src_height_ = 0;
+    bool pending_nv12_full_range_ = false;
+    bool pending_nv12_flip_ = false;
     bool pending_is_fp16_ = false;
     bool pending_is_bgr3_ = false;
+    bool pending_is_nv12_ = false;
+    uint64_t next_submit_id_ = 0;
+    uint64_t pending_submit_id_ = 0;
+    uint64_t completed_submit_id_ = 0;
     MatteFrameResult latest_matte_;
     std::vector<uint8_t> latest_matte_u8_;
     int matte_u8_width_ = 0;
     int matte_u8_height_ = 0;
+    bool matte_is_rgba_ = false;
     uint64_t latest_matte_sequence_ = 0;
     int pending_width_ = 0;
     int pending_height_ = 0;
@@ -74,7 +90,6 @@ private:
     bool frame_pending_ = false;
     bool logged_inference_ok_ = false;
     bool logged_inference_error_ = false;
-    int inference_ok_log_count_ = 0;
     int last_inference_ms_ = 0;
     bool using_cuda_ = false;
 };

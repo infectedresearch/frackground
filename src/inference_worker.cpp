@@ -8,63 +8,12 @@
 
 #include <obs-module.h>
 
-#include <chrono>
 #include <algorithm>
+#include <chrono>
 #include <utility>
 #include <vector>
 
 namespace {
-
-void protect_foreground(std::vector<float> &alpha)
-{
-    for (float &value : alpha) {
-        if (value > 0.0f)
-            value = value * 1.08f;
-        if (value > 1.0f)
-            value = 1.0f;
-    }
-}
-
-void hold_foreground(std::vector<float> &alpha, const std::vector<float> &prev, float decay)
-{
-    const size_t n = std::min(alpha.size(), prev.size());
-    for (size_t i = 0; i < n; ++i) {
-        const float held = prev[i] * decay;
-        if (alpha[i] < held)
-            alpha[i] = held;
-    }
-}
-
-void dilate_separable(std::vector<float> &alpha, int width, int height, int radius)
-{
-    if (alpha.empty() || width <= 0 || height <= 0 || radius <= 0)
-        return;
-
-    std::vector<float> tmp(alpha.size());
-    for (int y = 0; y < height; ++y) {
-        const float *row = alpha.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
-        float *out = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
-        for (int x = 0; x < width; ++x) {
-            const int x0 = std::max(0, x - radius);
-            const int x1 = std::min(width - 1, x + radius);
-            float m = 0.0f;
-            for (int xx = x0; xx <= x1; ++xx)
-                m = std::max(m, row[xx]);
-            out[x] = m;
-        }
-    }
-    for (int y = 0; y < height; ++y) {
-        float *out = alpha.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
-        for (int x = 0; x < width; ++x) {
-            const int y0 = std::max(0, y - radius);
-            const int y1 = std::min(height - 1, y + radius);
-            float m = 0.0f;
-            for (int yy = y0; yy <= y1; ++yy)
-                m = std::max(m, tmp[static_cast<size_t>(yy) * static_cast<size_t>(width) + static_cast<size_t>(x)]);
-            out[x] = m;
-        }
-    }
-}
 
 void alpha_to_u8(const std::vector<float> &alpha, std::vector<uint8_t> &out)
 {
@@ -109,6 +58,7 @@ void InferenceWorker::stop()
     }
 
     condition_.notify_one();
+    done_condition_.notify_all();
     if (thread_.joinable())
         thread_.join();
 }
@@ -140,93 +90,163 @@ void InferenceWorker::configure(std::string model_path, bool prefer_cuda, ModelR
         frame_pending_ = false;
         logged_inference_ok_ = false;
         logged_inference_error_ = false;
-        inference_ok_log_count_ = 0;
         status_ = model_path_.empty() ? "No model selected" : "Model load queued";
     }
 
     condition_.notify_one();
+    done_condition_.notify_all();
 }
 
-bool InferenceWorker::submit_frame(std::vector<float> rgb_chw, int width, int height, float downsample_ratio)
+uint64_t InferenceWorker::submit_frame(std::vector<float> rgb_chw, int width, int height, float downsample_ratio)
 {
     if (width <= 0 || height <= 0 || rgb_chw.size() != static_cast<size_t>(3 * width * height))
-        return false;
+        return 0;
 
+    uint64_t submit_id = 0;
     {
         std::lock_guard lock(mutex_);
         if (!running_ || !loaded_)
-            return false;
+            return 0;
 
         pending_rgb_chw_ = std::move(rgb_chw);
         pending_rgb_fp16_.clear();
         pending_bgr3_.clear();
+        pending_nv12_y_.clear();
+        pending_nv12_uv_.clear();
         pending_is_fp16_ = false;
         pending_is_bgr3_ = false;
+        pending_is_nv12_ = false;
         pending_width_ = width;
         pending_height_ = height;
         pending_downsample_ratio_ = downsample_ratio;
+        submit_id = ++next_submit_id_;
+        pending_submit_id_ = submit_id;
         frame_pending_ = true;
     }
 
     condition_.notify_one();
-    return true;
+    return submit_id;
 }
 
-bool InferenceWorker::submit_frame_fp16(std::vector<uint16_t> rgb_chw_fp16, int width, int height,
-                                        float downsample_ratio)
+uint64_t InferenceWorker::submit_frame_fp16(std::vector<uint16_t> rgb_chw_fp16, int width, int height,
+                                            float downsample_ratio)
 {
     if (width <= 0 || height <= 0 || rgb_chw_fp16.size() != static_cast<size_t>(3 * width * height))
-        return false;
+        return 0;
 
+    uint64_t submit_id = 0;
     {
         std::lock_guard lock(mutex_);
         if (!running_ || !loaded_)
-            return false;
+            return 0;
 
         pending_rgb_fp16_ = std::move(rgb_chw_fp16);
         pending_rgb_chw_.clear();
         pending_bgr3_.clear();
+        pending_nv12_y_.clear();
+        pending_nv12_uv_.clear();
         pending_is_fp16_ = true;
         pending_is_bgr3_ = false;
+        pending_is_nv12_ = false;
         pending_width_ = width;
         pending_height_ = height;
         pending_downsample_ratio_ = downsample_ratio;
+        submit_id = ++next_submit_id_;
+        pending_submit_id_ = submit_id;
         frame_pending_ = true;
     }
 
     condition_.notify_one();
-    return true;
+    return submit_id;
 }
 
-bool InferenceWorker::submit_bgr3(std::vector<uint8_t> packed_bgr, int width, int height, float downsample_ratio)
+uint64_t InferenceWorker::submit_bgr3(std::vector<uint8_t> packed_bgr, int width, int height, float downsample_ratio)
 {
     if (width <= 0 || height <= 0 || packed_bgr.size() != static_cast<size_t>(3 * width * height))
-        return false;
+        return 0;
 
+    uint64_t submit_id = 0;
     {
         std::lock_guard lock(mutex_);
         if (!running_ || !loaded_)
-            return false;
+            return 0;
 
         pending_bgr3_ = std::move(packed_bgr);
         pending_rgb_chw_.clear();
         pending_rgb_fp16_.clear();
+        pending_nv12_y_.clear();
+        pending_nv12_uv_.clear();
         pending_is_fp16_ = false;
         pending_is_bgr3_ = true;
+        pending_is_nv12_ = false;
         pending_width_ = width;
         pending_height_ = height;
         pending_downsample_ratio_ = downsample_ratio;
+        submit_id = ++next_submit_id_;
+        pending_submit_id_ = submit_id;
         frame_pending_ = true;
     }
 
     condition_.notify_one();
-    return true;
+    return submit_id;
+}
+
+uint64_t InferenceWorker::submit_nv12(std::vector<uint8_t> y_plane, std::vector<uint8_t> uv_plane, int src_width,
+                                      int src_height, bool full_range, bool flip, int dst_width, int dst_height,
+                                      float downsample_ratio)
+{
+    if (src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0)
+        return 0;
+    const size_t expected_y = static_cast<size_t>(src_width) * static_cast<size_t>(src_height);
+    const size_t expected_uv = static_cast<size_t>(src_width) * static_cast<size_t>((src_height + 1) / 2);
+    if (y_plane.size() < expected_y || uv_plane.size() < expected_uv)
+        return 0;
+
+    uint64_t submit_id = 0;
+    {
+        std::lock_guard lock(mutex_);
+        if (!running_ || !loaded_)
+            return 0;
+
+        pending_nv12_y_ = std::move(y_plane);
+        pending_nv12_uv_ = std::move(uv_plane);
+        pending_nv12_src_width_ = src_width;
+        pending_nv12_src_height_ = src_height;
+        pending_nv12_full_range_ = full_range;
+        pending_nv12_flip_ = flip;
+        pending_rgb_chw_.clear();
+        pending_rgb_fp16_.clear();
+        pending_bgr3_.clear();
+        pending_is_fp16_ = false;
+        pending_is_bgr3_ = false;
+        pending_is_nv12_ = true;
+        pending_width_ = dst_width;
+        pending_height_ = dst_height;
+        pending_downsample_ratio_ = downsample_ratio;
+        submit_id = ++next_submit_id_;
+        pending_submit_id_ = submit_id;
+        frame_pending_ = true;
+    }
+
+    condition_.notify_one();
+    return submit_id;
+}
+
+bool InferenceWorker::wait_for_submit(uint64_t submit_id, int timeout_ms)
+{
+    if (submit_id == 0 || timeout_ms <= 0)
+        return false;
+
+    std::unique_lock lock(mutex_);
+    return done_condition_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this, submit_id] {
+        return !running_ || !loaded_ || reconfigure_ || completed_submit_id_ >= submit_id;
+    });
 }
 
 bool InferenceWorker::latest_matte(MatteFrameResult &result) const
 {
     std::lock_guard lock(mutex_);
-    if (latest_matte_.alpha.empty())
+    if (latest_matte_.alpha.empty() && latest_matte_.alpha_u8.empty())
         return false;
 
     result = latest_matte_;
@@ -236,12 +256,25 @@ bool InferenceWorker::latest_matte(MatteFrameResult &result) const
 bool InferenceWorker::latest_matte_u8(int &width, int &height, std::vector<uint8_t> &alpha) const
 {
     std::lock_guard lock(mutex_);
-    if (latest_matte_u8_.empty() || matte_u8_width_ <= 0 || matte_u8_height_ <= 0)
+    if (latest_matte_u8_.empty() || matte_u8_width_ <= 0 || matte_u8_height_ <= 0 || matte_is_rgba_)
         return false;
 
     width = matte_u8_width_;
     height = matte_u8_height_;
     alpha.assign(latest_matte_u8_.begin(), latest_matte_u8_.end());
+    return true;
+}
+
+bool InferenceWorker::latest_matte_bytes(int &width, int &height, std::vector<uint8_t> &bytes, bool &is_rgba) const
+{
+    std::lock_guard lock(mutex_);
+    if (latest_matte_u8_.empty() || matte_u8_width_ <= 0 || matte_u8_height_ <= 0)
+        return false;
+
+    width = matte_u8_width_;
+    height = matte_u8_height_;
+    is_rgba = matte_is_rgba_;
+    bytes.assign(latest_matte_u8_.begin(), latest_matte_u8_.end());
     return true;
 }
 
@@ -277,17 +310,27 @@ bool InferenceWorker::using_cuda() const
 
 void InferenceWorker::run()
 {
+    std::vector<uint16_t> fp16_scratch;
+
     while (true) {
         std::string model_path;
         ModelRuntimeConfig config;
         std::vector<float> frame;
         std::vector<uint16_t> frame_fp16;
         std::vector<uint8_t> frame_bgr3;
+        std::vector<uint8_t> frame_nv12_y;
+        std::vector<uint8_t> frame_nv12_uv;
+        int nv12_src_width = 0;
+        int nv12_src_height = 0;
+        bool nv12_full_range = false;
+        bool nv12_flip = false;
         bool frame_is_fp16 = false;
         bool frame_is_bgr3 = false;
+        bool frame_is_nv12 = false;
         int frame_width = 0;
         int frame_height = 0;
         float downsample_ratio = 1.0f;
+        uint64_t submit_id = 0;
         bool prefer_cuda = true;
         bool should_reconfigure = false;
         bool should_run_frame = false;
@@ -309,17 +352,28 @@ void InferenceWorker::run()
                 config = config_;
                 frame_is_fp16 = pending_is_fp16_;
                 frame_is_bgr3 = pending_is_bgr3_;
-                if (pending_is_bgr3_)
+                frame_is_nv12 = pending_is_nv12_;
+                if (pending_is_nv12_) {
+                    frame_nv12_y = std::move(pending_nv12_y_);
+                    frame_nv12_uv = std::move(pending_nv12_uv_);
+                    nv12_src_width = pending_nv12_src_width_;
+                    nv12_src_height = pending_nv12_src_height_;
+                    nv12_full_range = pending_nv12_full_range_;
+                    nv12_flip = pending_nv12_flip_;
+                } else if (pending_is_bgr3_) {
                     frame_bgr3 = std::move(pending_bgr3_);
-                else if (pending_is_fp16_)
+                } else if (pending_is_fp16_) {
                     frame_fp16 = std::move(pending_rgb_fp16_);
-                else
+                } else {
                     frame = std::move(pending_rgb_chw_);
+                }
                 frame_width = pending_width_;
                 frame_height = pending_height_;
                 downsample_ratio = pending_downsample_ratio_;
+                submit_id = pending_submit_id_;
                 pending_is_fp16_ = false;
                 pending_is_bgr3_ = false;
+                pending_is_nv12_ = false;
                 frame_pending_ = false;
                 should_run_frame = true;
             }
@@ -341,21 +395,31 @@ void InferenceWorker::run()
                     adapter_status = rvm_adapter_.validate(backend_.metadata(), config);
                 loaded = adapter_status.find("failed") == std::string::npos;
                 blog(LOG_INFO, "[frackground] %s", backend_.status().c_str());
-                std::lock_guard lock(mutex_);
-                loaded_ = loaded;
-                using_cuda_ = backend_.using_cuda();
-                last_inference_ms_ = 0;
-                status_ = backend_.status() + "; " + adapter_status;
+                {
+                    std::lock_guard lock(mutex_);
+                    loaded_ = loaded;
+                    using_cuda_ = backend_.using_cuda();
+                    last_inference_ms_ = 0;
+                    status_ = backend_.status() + "; " + adapter_status;
+                }
+                done_condition_.notify_all();
                 continue;
             }
 
-            std::lock_guard lock(mutex_);
-            loaded_ = loaded;
-            using_cuda_ = false;
-            last_inference_ms_ = 0;
-            latest_matte_ = {};
-            latest_matte_sequence_ = 0;
-            status_ = backend_.status();
+            {
+                std::lock_guard lock(mutex_);
+                loaded_ = loaded;
+                using_cuda_ = false;
+                last_inference_ms_ = 0;
+                latest_matte_ = {};
+                latest_matte_u8_.clear();
+                matte_u8_width_ = 0;
+                matte_u8_height_ = 0;
+                matte_is_rgba_ = false;
+                latest_matte_sequence_ = 0;
+                status_ = backend_.status();
+            }
+            done_condition_.notify_all();
             continue;
         }
 
@@ -371,11 +435,19 @@ void InferenceWorker::run()
             } else if (config.model_type == ModelType::Fcn) {
                 ok = backend_.run_fcn_frame(frame, frame_width, frame_height, config.fcn_target_class,
                                            config.fcn_confidence_threshold, result, error);
+            } else if (frame_is_nv12) {
+                fp16_scratch.resize(static_cast<size_t>(3 * frame_width * frame_height));
+                convert_nv12_to_fp16_chw(frame_nv12_y.data(), static_cast<uint32_t>(nv12_src_width),
+                                         frame_nv12_uv.data(), static_cast<uint32_t>(nv12_src_width), nv12_src_width,
+                                         nv12_src_height, nv12_full_range, nv12_flip, frame_width, frame_height,
+                                         fp16_scratch.data());
+                ok = backend_.run_rvm_frame_fp16(fp16_scratch, frame_width, frame_height, downsample_ratio, result,
+                                                 error);
             } else if (frame_is_bgr3) {
-                frame_fp16.resize(static_cast<size_t>(3 * frame_width * frame_height));
+                fp16_scratch.resize(static_cast<size_t>(3 * frame_width * frame_height));
                 convert_bgr3_to_fp16_chw(frame_bgr3.data(), static_cast<uint32_t>(frame_width * 3), frame_width,
-                                         frame_height, frame_fp16.data());
-                ok = backend_.run_rvm_frame_fp16(frame_fp16, frame_width, frame_height, downsample_ratio, result,
+                                         frame_height, fp16_scratch.data());
+                ok = backend_.run_rvm_frame_fp16(fp16_scratch, frame_width, frame_height, downsample_ratio, result,
                                                  error);
             } else if (frame_is_fp16) {
                 ok = backend_.run_rvm_frame_fp16(frame_fp16, frame_width, frame_height, downsample_ratio, result,
@@ -386,38 +458,42 @@ void InferenceWorker::run()
             const auto end = std::chrono::steady_clock::now();
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
 
-            std::lock_guard lock(mutex_);
-            if (ok) {
-                const auto [min_alpha, max_alpha] = std::ranges::minmax(result.alpha);
-                if (config.model_type == ModelType::Rvm) {
-                    protect_foreground(result.alpha);
-                    if (!latest_matte_.alpha.empty() && latest_matte_.width == result.width &&
-                        latest_matte_.height == result.height)
-                        hold_foreground(result.alpha, latest_matte_.alpha, 0.82f);
-                    dilate_separable(result.alpha, result.width, result.height, 2);
-                }
-                alpha_to_u8(result.alpha, latest_matte_u8_);
-                latest_matte_ = std::move(result);
-                matte_u8_width_ = latest_matte_.width;
-                matte_u8_height_ = latest_matte_.height;
-                last_inference_ms_ = static_cast<int>(elapsed_ms);
-                ++latest_matte_sequence_;
-                status_ = "Inference ok; last frame " + std::to_string(elapsed_ms) + " ms";
-                if (!logged_inference_ok_) {
-                    blog(LOG_INFO, "[frackground] %s; matte=%dx%d alpha=[%.3f, %.3f]", status_.c_str(),
-                         latest_matte_.width, latest_matte_.height, min_alpha, max_alpha);
-                    logged_inference_ok_ = true;
-                } else if (++inference_ok_log_count_ % 10 == 0) {
-                    blog(LOG_INFO, "[frackground] Inference ok seq=%llu; last frame %lld ms",
-                         static_cast<unsigned long long>(latest_matte_sequence_), static_cast<long long>(elapsed_ms));
-                }
-            } else {
-                status_ = "Inference failed: " + error;
-                if (!logged_inference_error_) {
-                    blog(LOG_ERROR, "[frackground] %s", status_.c_str());
-                    logged_inference_error_ = true;
+            {
+                std::lock_guard lock(mutex_);
+                if (ok) {
+                    if (!result.alpha_u8.empty()) {
+                        latest_matte_u8_ = std::move(result.alpha_u8);
+                        matte_is_rgba_ = false;
+                    } else {
+                        alpha_to_u8(result.alpha, latest_matte_u8_);
+                        matte_is_rgba_ = false;
+                    }
+                    matte_u8_width_ = result.width;
+                    matte_u8_height_ = result.height;
+                    latest_matte_.width = result.width;
+                    latest_matte_.height = result.height;
+                    latest_matte_.alpha = std::move(result.alpha);
+                    last_inference_ms_ = static_cast<int>(elapsed_ms);
+                    ++latest_matte_sequence_;
+                    if (submit_id > completed_submit_id_)
+                        completed_submit_id_ = submit_id;
+                    status_ = "Inference ok; last frame " + std::to_string(elapsed_ms) + " ms";
+                    if (!logged_inference_ok_) {
+                        blog(LOG_INFO, "[frackground] %s; matte=%dx%d", status_.c_str(), matte_u8_width_,
+                             matte_u8_height_);
+                        logged_inference_ok_ = true;
+                    }
+                } else {
+                    if (submit_id > completed_submit_id_)
+                        completed_submit_id_ = submit_id;
+                    status_ = "Inference failed: " + error;
+                    if (!logged_inference_error_) {
+                        blog(LOG_ERROR, "[frackground] %s", status_.c_str());
+                        logged_inference_error_ = true;
+                    }
                 }
             }
+            done_condition_.notify_all();
             continue;
         }
     }

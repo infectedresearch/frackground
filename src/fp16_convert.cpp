@@ -1,7 +1,10 @@
 #include "fp16_convert.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -104,28 +107,116 @@ void convert_f16_to_f32_serial(const uint16_t *src, float *dst, size_t count)
         dst[i] = f16_to_f32_soft(src[i]);
 }
 
+class ChunkPool {
+public:
+    ChunkPool()
+    {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int total = static_cast<int>(hw == 0 ? 4 : std::min(hw, 8u));
+        worker_count_ = std::max(0, total - 1);
+        workers_.reserve(static_cast<size_t>(worker_count_));
+        for (int i = 0; i < worker_count_; ++i)
+            workers_.emplace_back(&ChunkPool::worker_loop, this, i + 1);
+    }
+
+    ~ChunkPool()
+    {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+            ++generation_;
+        }
+        cv_.notify_all();
+        for (auto &w : workers_) {
+            if (w.joinable())
+                w.join();
+        }
+    }
+
+    int total_threads() const noexcept { return worker_count_ + 1; }
+
+    void run(size_t count, const std::function<void(size_t, size_t)> &fn)
+    {
+        const int threads = worker_count_ + 1;
+        const size_t chunk = (count + static_cast<size_t>(threads) - 1) / static_cast<size_t>(threads);
+
+        {
+            std::lock_guard lock(mutex_);
+            current_fn_ = &fn;
+            current_count_ = count;
+            current_chunk_ = chunk;
+            active_workers_ = worker_count_;
+            ++generation_;
+        }
+        cv_.notify_all();
+
+        const size_t end0 = std::min(count, chunk);
+        if (end0 > 0)
+            fn(0, end0);
+
+        std::unique_lock lock(mutex_);
+        done_cv_.wait(lock, [this] { return active_workers_ == 0; });
+        current_fn_ = nullptr;
+    }
+
+private:
+    void worker_loop(int index)
+    {
+        uint64_t seen_gen = 0;
+        while (true) {
+            const std::function<void(size_t, size_t)> *fn = nullptr;
+            size_t count = 0;
+            size_t chunk = 0;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [this, seen_gen] { return stop_ || generation_ != seen_gen; });
+                if (stop_)
+                    return;
+                seen_gen = generation_;
+                fn = current_fn_;
+                count = current_count_;
+                chunk = current_chunk_;
+            }
+
+            const size_t begin = static_cast<size_t>(index) * chunk;
+            if (fn && begin < count) {
+                const size_t end = std::min(count, begin + chunk);
+                (*fn)(begin, end);
+            }
+
+            {
+                std::lock_guard lock(mutex_);
+                if (--active_workers_ == 0)
+                    done_cv_.notify_one();
+            }
+        }
+    }
+
+    int worker_count_ = 0;
+    std::vector<std::thread> workers_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    const std::function<void(size_t, size_t)> *current_fn_ = nullptr;
+    size_t current_count_ = 0;
+    size_t current_chunk_ = 0;
+    uint64_t generation_ = 0;
+    int active_workers_ = 0;
+    bool stop_ = false;
+};
+
 template <typename Fn>
 void parallel_for_chunks(size_t count, size_t min_chunk, Fn &&fn)
 {
-    unsigned hw = std::thread::hardware_concurrency();
-    int threads = static_cast<int>(hw == 0 ? 4 : std::min(hw, 8u));
-    if (count < min_chunk || threads <= 1) {
+    static ChunkPool pool;
+    static std::mutex call_mutex;
+    if (count < min_chunk || pool.total_threads() <= 1) {
         fn(static_cast<size_t>(0), count);
         return;
     }
-
-    const size_t chunk = (count + static_cast<size_t>(threads) - 1) / static_cast<size_t>(threads);
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<size_t>(threads));
-    for (int t = 0; t < threads; ++t) {
-        const size_t begin = static_cast<size_t>(t) * chunk;
-        if (begin >= count)
-            break;
-        const size_t end = std::min(count, begin + chunk);
-        workers.emplace_back([begin, end, &fn] { fn(begin, end); });
-    }
-    for (auto &worker : workers)
-        worker.join();
+    std::lock_guard lock(call_mutex);
+    std::function<void(size_t, size_t)> wrapped = std::ref(fn);
+    pool.run(count, wrapped);
 }
 
 } // namespace
@@ -171,12 +262,14 @@ void convert_bgr3_to_fp16_chw(const uint8_t *src, uint32_t linesize, int width, 
 }
 
 void downsample_bgr3_packed(const uint8_t *src, uint32_t linesize, int src_width, int src_height, uint8_t *dst,
-                            int dst_width, int dst_height)
+                            int dst_width, int dst_height, bool flip)
 {
     if (src_width == dst_width && src_height == dst_height) {
-        for (int y = 0; y < dst_height; ++y)
+        for (int y = 0; y < dst_height; ++y) {
+            const int sy = flip ? (src_height - 1 - y) : y;
             std::memcpy(dst + static_cast<size_t>(y) * static_cast<size_t>(dst_width) * 3,
-                        src + static_cast<size_t>(y) * linesize, static_cast<size_t>(dst_width) * 3);
+                        src + static_cast<size_t>(sy) * linesize, static_cast<size_t>(dst_width) * 3);
+        }
         return;
     }
 
@@ -192,8 +285,10 @@ void downsample_bgr3_packed(const uint8_t *src, uint32_t linesize, int src_width
             y0 = 0;
         const int y1 = std::min(y0 + 1, max_y);
         const float wy = fy - static_cast<float>(y0);
-        const uint8_t *row0 = src + static_cast<size_t>(y0) * linesize;
-        const uint8_t *row1 = src + static_cast<size_t>(y1) * linesize;
+        const int sy0 = flip ? (max_y - y0) : y0;
+        const int sy1 = flip ? (max_y - y1) : y1;
+        const uint8_t *row0 = src + static_cast<size_t>(sy0) * linesize;
+        const uint8_t *row1 = src + static_cast<size_t>(sy1) * linesize;
         uint8_t *drow = dst + static_cast<size_t>(y) * static_cast<size_t>(dst_width) * 3;
 
         for (int x = 0; x < dst_width; ++x) {
@@ -214,4 +309,155 @@ void downsample_bgr3_packed(const uint8_t *src, uint32_t linesize, int src_width
             }
         }
     }
+}
+
+void convert_nv12_to_fp16_chw(const uint8_t *y_plane, uint32_t y_stride, const uint8_t *uv_plane, uint32_t uv_stride,
+                              int src_width, int src_height, bool full_range, bool flip, int dst_width, int dst_height,
+                              uint16_t *dst)
+{
+    const size_t plane = static_cast<size_t>(dst_width) * static_cast<size_t>(dst_height);
+    const float scale_x = static_cast<float>(src_width) / static_cast<float>(dst_width);
+    const float scale_y = static_cast<float>(src_height) / static_cast<float>(dst_height);
+    const int max_x = src_width - 1;
+    const int max_y = src_height - 1;
+
+    std::vector<int> sx_lut(static_cast<size_t>(dst_width));
+    std::vector<int> uvx_lut(static_cast<size_t>(dst_width));
+    for (int x = 0; x < dst_width; ++x) {
+        const int sx = std::min(static_cast<int>((static_cast<float>(x) + 0.5f) * scale_x), max_x);
+        sx_lut[static_cast<size_t>(x)] = sx;
+        uvx_lut[static_cast<size_t>(x)] = (sx >> 1) << 1;
+    }
+
+    const float y_scale = full_range ? (1.0f / 255.0f) : (1.0f / 219.0f);
+    const float y_bias = full_range ? 0.0f : (-16.0f / 219.0f);
+    const float uv_scale = full_range ? (1.0f / 255.0f) : (1.0f / 224.0f);
+
+    parallel_for_chunks(static_cast<size_t>(dst_height), 16, [&](size_t y0, size_t y1) {
+        std::vector<float> row_r(static_cast<size_t>(dst_width));
+        std::vector<float> row_g(static_cast<size_t>(dst_width));
+        std::vector<float> row_b(static_cast<size_t>(dst_width));
+
+        for (size_t y = y0; y < y1; ++y) {
+            int sy = std::min(static_cast<int>((static_cast<float>(y) + 0.5f) * scale_y), max_y);
+            if (flip)
+                sy = max_y - sy;
+            const uint8_t *y_row = y_plane + static_cast<size_t>(sy) * y_stride;
+            const uint8_t *uv_row = uv_plane + static_cast<size_t>(sy >> 1) * uv_stride;
+
+            for (int x = 0; x < dst_width; ++x) {
+                const float yv = std::max(0.0f, static_cast<float>(y_row[sx_lut[static_cast<size_t>(x)]]) * y_scale + y_bias);
+                const int uvx = uvx_lut[static_cast<size_t>(x)];
+                const float u = (static_cast<float>(uv_row[uvx]) - 128.0f) * uv_scale;
+                const float v = (static_cast<float>(uv_row[uvx + 1]) - 128.0f) * uv_scale;
+
+                row_r[static_cast<size_t>(x)] = std::clamp(yv + 1.5748f * v, 0.0f, 1.0f);
+                row_g[static_cast<size_t>(x)] = std::clamp(yv - 0.1873f * u - 0.4681f * v, 0.0f, 1.0f);
+                row_b[static_cast<size_t>(x)] = std::clamp(yv + 1.8556f * u, 0.0f, 1.0f);
+            }
+
+            const size_t row_off = y * static_cast<size_t>(dst_width);
+            convert_f32_to_f16_serial(row_r.data(), dst + row_off, static_cast<size_t>(dst_width));
+            convert_f32_to_f16_serial(row_g.data(), dst + plane + row_off, static_cast<size_t>(dst_width));
+            convert_f32_to_f16_serial(row_b.data(), dst + plane * 2 + row_off, static_cast<size_t>(dst_width));
+        }
+    });
+}
+
+namespace {
+
+inline uint8_t to_u8_clamped(float v)
+{
+    if (v <= 0.0f)
+        return 0;
+    if (v >= 1.0f)
+        return 255;
+    return static_cast<uint8_t>(v * 255.0f + 0.5f);
+}
+
+// Clean matte floor/ceiling: suppresses faint background mist (< 0.05 -> 0) and
+// locks solid foreground (> 0.90 -> 1) so hats/clothes never shimmer translucent.
+inline uint8_t clean_alpha_to_u8(float a)
+{
+    constexpr float kFloor = 0.05f;
+    constexpr float kCeil = 0.90f;
+    constexpr float kInvRange = 1.0f / (kCeil - kFloor);
+    if (a <= kFloor)
+        return 0;
+    if (a >= kCeil)
+        return 255;
+    return static_cast<uint8_t>((a - kFloor) * (kInvRange * 255.0f) + 0.5f);
+}
+
+} // namespace
+
+void pack_rvm_f16_to_rgba8(const uint16_t *fgr_f16, const uint16_t *pha_f16, int width, int height, uint8_t *dst_rgba)
+{
+    const size_t plane = static_cast<size_t>(width) * static_cast<size_t>(height);
+
+    parallel_for_chunks(static_cast<size_t>(height), 16, [&](size_t y0, size_t y1) {
+        std::vector<float> row_r(static_cast<size_t>(width));
+        std::vector<float> row_g(static_cast<size_t>(width));
+        std::vector<float> row_b(static_cast<size_t>(width));
+        std::vector<float> row_a(static_cast<size_t>(width));
+
+        for (size_t y = y0; y < y1; ++y) {
+            const size_t row_off = y * static_cast<size_t>(width);
+            convert_f16_to_f32_serial(fgr_f16 + row_off, row_r.data(), static_cast<size_t>(width));
+            convert_f16_to_f32_serial(fgr_f16 + plane + row_off, row_g.data(), static_cast<size_t>(width));
+            convert_f16_to_f32_serial(fgr_f16 + plane * 2 + row_off, row_b.data(), static_cast<size_t>(width));
+            convert_f16_to_f32_serial(pha_f16 + row_off, row_a.data(), static_cast<size_t>(width));
+
+            uint8_t *out = dst_rgba + row_off * 4;
+            for (int x = 0; x < width; ++x) {
+                const size_t xi = static_cast<size_t>(x);
+                out[xi * 4 + 0] = to_u8_clamped(row_r[xi]);
+                out[xi * 4 + 1] = to_u8_clamped(row_g[xi]);
+                out[xi * 4 + 2] = to_u8_clamped(row_b[xi]);
+                out[xi * 4 + 3] = clean_alpha_to_u8(row_a[xi]);
+            }
+        }
+    });
+}
+
+void pack_rvm_f32_to_rgba8(const float *fgr_f32, const float *pha_f32, int width, int height, uint8_t *dst_rgba)
+{
+    const size_t plane = static_cast<size_t>(width) * static_cast<size_t>(height);
+
+    parallel_for_chunks(static_cast<size_t>(height), 16, [&](size_t y0, size_t y1) {
+        for (size_t y = y0; y < y1; ++y) {
+            const size_t row_off = y * static_cast<size_t>(width);
+            uint8_t *out = dst_rgba + row_off * 4;
+            for (int x = 0; x < width; ++x) {
+                const size_t idx = row_off + static_cast<size_t>(x);
+                out[static_cast<size_t>(x) * 4 + 0] = to_u8_clamped(fgr_f32[idx]);
+                out[static_cast<size_t>(x) * 4 + 1] = to_u8_clamped(fgr_f32[plane + idx]);
+                out[static_cast<size_t>(x) * 4 + 2] = to_u8_clamped(fgr_f32[plane * 2 + idx]);
+                out[static_cast<size_t>(x) * 4 + 3] = clean_alpha_to_u8(pha_f32[idx]);
+            }
+        }
+    });
+}
+
+void pack_pha_f16_to_u8(const uint16_t *pha_f16, int width, int height, uint8_t *dst_u8)
+{
+    parallel_for_chunks(static_cast<size_t>(height), 16, [&](size_t y0, size_t y1) {
+        std::vector<float> row_a(static_cast<size_t>(width));
+        for (size_t y = y0; y < y1; ++y) {
+            const size_t row_off = y * static_cast<size_t>(width);
+            convert_f16_to_f32_serial(pha_f16 + row_off, row_a.data(), static_cast<size_t>(width));
+            uint8_t *out = dst_u8 + row_off;
+            for (int x = 0; x < width; ++x)
+                out[static_cast<size_t>(x)] = clean_alpha_to_u8(row_a[static_cast<size_t>(x)]);
+        }
+    });
+}
+
+void pack_pha_f32_to_u8(const float *pha_f32, int width, int height, uint8_t *dst_u8)
+{
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    parallel_for_chunks(count, 65536, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i)
+            dst_u8[i] = clean_alpha_to_u8(pha_f32[i]);
+    });
 }

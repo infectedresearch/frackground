@@ -43,6 +43,7 @@ struct FrackgroundFilter {
     std::vector<uint8_t> matte_upload;
     uint32_t matte_width = 0;
     uint32_t matte_height = 0;
+    bool matte_is_rgba = false;
     uint32_t stage_width = 0;
     uint32_t stage_height = 0;
     uint64_t last_uploaded_matte_sequence = 0;
@@ -51,14 +52,15 @@ struct FrackgroundFilter {
     bool stage_valid[2] = {false, false};
     float test_matte_strength = 0.0f;
     float foreground_protection = 0.75f;
-    float edge_softness = 0.5f;
-    float temporal_smoothing = 0.13f;
+    float edge_softness = 0.15f;
+    float temporal_smoothing = 0.0f;
     bool prefer_cuda = true;
     bool debug_view = false;
     bool logged_model_ready = false;
     bool logged_first_submit = false;
     bool logged_filter_video_waiting = false;
     bool logged_first_matte = false;
+    bool published_warm_status = false;
     bool logged_stage_wait = false;
     bool logged_stage_map_failed = false;
     bool logged_stage_ready = false;
@@ -72,10 +74,12 @@ struct FrackgroundFilter {
     int submit_log_count = 0;
     int filter_video_log_count = 0;
     int slow_streak = 0;
+    int fast_streak = 0;
     bool warned_cpu = false;
     bool size_initialized = false;
     bool scaled_down = false;
     std::string last_subject;
+    std::string last_quality;
     std::string device_label;
 };
 
@@ -342,22 +346,39 @@ static void maybe_adapt_inference_size(FrackgroundFilter *filter)
     if (ms <= 0)
         return;
 
-    if (ms > 24)
+    if (ms > 30) {
         ++filter->slow_streak;
-    else
+        filter->fast_streak = 0;
+    } else if (ms <= 16 && filter->scaled_down) {
         filter->slow_streak = 0;
+        ++filter->fast_streak;
+    } else {
+        filter->slow_streak = 0;
+        filter->fast_streak = 0;
+    }
 
-    if (filter->slow_streak < 12)
+    if (filter->slow_streak >= 20) {
+        filter->slow_streak = 0;
+        const int width = filter->model_config.inference_width;
+        if (width > 960)
+            apply_inference_size(filter, 960, 540, "inference too slow");
+        else if (width > 640)
+            apply_inference_size(filter, 640, 360, "inference too slow");
+        else if (width > 512)
+            apply_inference_size(filter, 512, 288, "inference too slow");
         return;
+    }
 
-    filter->slow_streak = 0;
-    const int width = filter->model_config.inference_width;
-    if (width > 960)
-        apply_inference_size(filter, 960, 540, "inference too slow");
-    else if (width > 640)
-        apply_inference_size(filter, 640, 360, "inference too slow");
-    else if (width > 512)
-        apply_inference_size(filter, 512, 288, "inference too slow");
+    if (filter->fast_streak >= 60) {
+        filter->fast_streak = 0;
+        const int width = filter->model_config.inference_width;
+        if (width < 640)
+            apply_inference_size(filter, 640, 360, "headroom recovered");
+        else if (width < 960)
+            apply_inference_size(filter, 960, 540, "headroom recovered");
+        else if (width < 1280)
+            apply_inference_size(filter, 1280, 720, "headroom recovered");
+    }
 }
 
 static void load_effect(FrackgroundFilter *filter)
@@ -387,23 +408,31 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->edge_softness = static_cast<float>(obs_data_get_double(settings, "edge_softness"));
     const std::string subject = obs_data_get_string(settings, "subject");
     const bool dog_mode = subject == "dog";
+    std::string quality = obs_data_get_string(settings, "quality");
+    if (quality.empty())
+        quality = "high";
+    const bool has_resnet50 = bundled_model_exists("rvm_resnet50_fp16.onnx");
+    const bool use_resnet50 = !dog_mode && quality == "high" && has_resnet50;
 
     filter->model_config.model_type = dog_mode ? ModelType::MaskRcnn : ModelType::Rvm;
-    filter->model_path = module_file_string(dog_mode ? "MaskRCNN-12-int8.onnx" : "rvm_mobilenetv3_fp16.onnx");
+    filter->model_path = module_file_string(
+        dog_mode ? "MaskRCNN-12-int8.onnx" : (use_resnet50 ? "rvm_resnet50_fp16.onnx" : "rvm_mobilenetv3_fp16.onnx"));
     // RVM runs on the near-full-resolution frame; its downsample_ratio keeps the
     // encoder cheap while the guided upsampler emits a full-res matte.
     filter->model_config.quality_mode = QualityMode::Quality;
     const bool cuda_listed = filter->inference_worker && filter->inference_worker->cuda_available();
     if (filter->device_label.empty() && cuda_listed)
         filter->device_label = detect_nvidia_gpu_name();
-    const bool subject_changed = filter->last_subject != subject;
+    const bool subject_changed = filter->last_subject != subject || filter->last_quality != quality;
     if (!filter->size_initialized || subject_changed) {
         filter->model_config.inference_width = dog_mode ? 960 : (cuda_listed ? 1280 : 512);
         filter->model_config.inference_height = dog_mode ? 640 : (cuda_listed ? 720 : 288);
         filter->scaled_down = !dog_mode && !cuda_listed;
         filter->size_initialized = true;
         filter->last_subject = subject;
+        filter->last_quality = quality;
         filter->slow_streak = 0;
+        filter->fast_streak = 0;
     }
     // Motion-adaptive: high weight on static pixels (hair shimmer), near-zero on
     // moving pixels so head turns don't trail.
@@ -419,6 +448,7 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->logged_first_submit = false;
     filter->logged_filter_video_waiting = false;
     filter->logged_first_matte = false;
+    filter->published_warm_status = false;
     filter->logged_stage_wait = false;
     filter->logged_stage_map_failed = false;
     filter->logged_stage_ready = false;
@@ -522,8 +552,9 @@ static float clamp_channel(float value)
 static void yuv_to_rgb(float y_value, float u_value, float v_value, bool full_range, float &r, float &g, float &b)
 {
     const float y = full_range ? y_value : std::max(0.0f, (y_value * 255.0f - 16.0f) / 219.0f);
-    const float u = u_value - 0.5f;
-    const float v = v_value - 0.5f;
+    const float uv_scale = full_range ? 1.0f : (255.0f / 224.0f);
+    const float u = (u_value - 0.5f) * uv_scale;
+    const float v = (v_value - 0.5f) * uv_scale;
 
     r = clamp_channel(y + 1.5748f * v);
     g = clamp_channel(y - 0.1873f * u - 0.4681f * v);
@@ -657,7 +688,8 @@ static std::vector<float> convert_frame_to_rgb_chw(const obs_source_frame *frame
         float *b_plane = rgb.data() + plane_size * 2;
 
         for (int y = 0; y < output_height; ++y) {
-            const uint8_t *row = frame->data[0] + static_cast<size_t>(y) * frame->linesize[0];
+            const int sy = frame->flip ? (output_height - 1 - y) : y;
+            const uint8_t *row = frame->data[0] + static_cast<size_t>(sy) * frame->linesize[0];
             const size_t dst_row = static_cast<size_t>(y) * static_cast<size_t>(output_width);
 
             for (int x = 0; x < output_width; ++x) {
@@ -672,8 +704,10 @@ static std::vector<float> convert_frame_to_rgb_chw(const obs_source_frame *frame
     }
 
     for (int y = 0; y < output_height; ++y) {
-        const int sy = std::min(static_cast<int>(std::floor((static_cast<float>(y) + 0.5f) * scale_y)),
-                                static_cast<int>(frame->height) - 1);
+        int sy = std::min(static_cast<int>(std::floor((static_cast<float>(y) + 0.5f) * scale_y)),
+                          static_cast<int>(frame->height) - 1);
+        if (frame->flip)
+            sy = static_cast<int>(frame->height) - 1 - sy;
 
         for (int x = 0; x < output_width; ++x) {
             const int sx = std::min(static_cast<int>(std::floor((static_cast<float>(x) + 0.5f) * scale_x)),
@@ -687,33 +721,6 @@ static std::vector<float> convert_frame_to_rgb_chw(const obs_source_frame *frame
             rgb[dst] = r;
             rgb[plane_size + dst] = g;
             rgb[plane_size * 2 + dst] = b;
-        }
-    }
-
-    return rgb;
-}
-
-static std::vector<float> convert_rgba_texture_data_to_rgb_chw(const uint8_t *data, uint32_t linesize,
-                                                               int source_width, int source_height, int output_width,
-                                                               int output_height)
-{
-    std::vector<float> rgb(static_cast<size_t>(3 * output_width * output_height));
-    const float scale_x = static_cast<float>(source_width) / static_cast<float>(output_width);
-    const float scale_y = static_cast<float>(source_height) / static_cast<float>(output_height);
-    const size_t plane_size = static_cast<size_t>(output_width * output_height);
-
-    for (int y = 0; y < output_height; ++y) {
-        const int sy = std::min(static_cast<int>(std::floor((static_cast<float>(y) + 0.5f) * scale_y)), source_height - 1);
-        const auto *row = data + static_cast<size_t>(sy) * linesize;
-
-        for (int x = 0; x < output_width; ++x) {
-            const int sx = std::min(static_cast<int>(std::floor((static_cast<float>(x) + 0.5f) * scale_x)),
-                                    source_width - 1);
-            const auto *pixel = row + static_cast<size_t>(sx) * 4;
-            const size_t dst = static_cast<size_t>(y * output_width + x);
-            rgb[dst] = static_cast<float>(pixel[0]) / 255.0f;
-            rgb[plane_size + dst] = static_cast<float>(pixel[1]) / 255.0f;
-            rgb[plane_size * 2 + dst] = static_cast<float>(pixel[2]) / 255.0f;
         }
     }
 
@@ -735,13 +742,10 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
     }
 
     if (!filter->logged_filter_video_ready) {
-        blog(LOG_INFO, "[frackground] filter_video has model and frame: format=%d %ux%u linesize=[%u,%u,%u]",
-             static_cast<int>(frame->format), frame->width, frame->height, frame->linesize[0], frame->linesize[1],
-             frame->linesize[2]);
+        blog(LOG_INFO, "[frackground] filter_video has model and frame: format=%d %ux%u flip=%s linesize=[%u,%u,%u]",
+             static_cast<int>(frame->format), frame->width, frame->height, frame->flip ? "yes" : "no",
+             frame->linesize[0], frame->linesize[1], frame->linesize[2]);
         filter->logged_filter_video_ready = true;
-    } else if (++filter->filter_video_log_count % 120 == 0) {
-        blog(LOG_INFO, "[frackground] filter_video frame count=%d format=%d", filter->filter_video_log_count,
-             static_cast<int>(frame->format));
     }
 
     if (!frame_format_supported(frame->format) || !frame_planes_available(frame)) {
@@ -762,24 +766,56 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
     const float downsample_ratio = filter->model_config.model_type == ModelType::Rvm
                                        ? rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width, output_height)
                                        : 1.0f;
-    bool submitted = false;
-    if (filter->model_config.model_type == ModelType::Rvm && frame->format == VIDEO_FORMAT_BGR3) {
+    uint64_t submit_id = 0;
+    if (filter->model_config.model_type == ModelType::Rvm && frame->format == VIDEO_FORMAT_NV12) {
+        const size_t src_w = frame->width;
+        const size_t src_h = frame->height;
+        const size_t uv_h = (src_h + 1) / 2;
+        std::vector<uint8_t> y_plane(src_w * src_h);
+        std::vector<uint8_t> uv_plane(src_w * uv_h);
+        if (frame->linesize[0] == src_w) {
+            std::memcpy(y_plane.data(), frame->data[0], y_plane.size());
+        } else {
+            for (size_t y = 0; y < src_h; ++y)
+                std::memcpy(y_plane.data() + y * src_w, frame->data[0] + y * frame->linesize[0], src_w);
+        }
+        if (frame->linesize[1] == src_w) {
+            std::memcpy(uv_plane.data(), frame->data[1], uv_plane.size());
+        } else {
+            for (size_t y = 0; y < uv_h; ++y)
+                std::memcpy(uv_plane.data() + y * src_w, frame->data[1] + y * frame->linesize[1], src_w);
+        }
+        submit_id = filter->inference_worker->submit_nv12(std::move(y_plane), std::move(uv_plane),
+                                                          static_cast<int>(src_w), static_cast<int>(src_h),
+                                                          frame->full_range, frame->flip, output_width, output_height,
+                                                          downsample_ratio);
+    } else if (filter->model_config.model_type == ModelType::Rvm && frame->format == VIDEO_FORMAT_BGR3) {
         std::vector<uint8_t> packed(static_cast<size_t>(3 * output_width * output_height));
         downsample_bgr3_packed(frame->data[0], frame->linesize[0], static_cast<int>(frame->width),
-                               static_cast<int>(frame->height), packed.data(), output_width, output_height);
-        submitted = filter->inference_worker->submit_bgr3(std::move(packed), output_width, output_height,
+                               static_cast<int>(frame->height), packed.data(), output_width, output_height,
+                               frame->flip);
+        submit_id = filter->inference_worker->submit_bgr3(std::move(packed), output_width, output_height,
                                                           downsample_ratio);
     } else {
         auto rgb = convert_frame_to_rgb_chw(frame, output_width, output_height);
-        submitted = filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height, downsample_ratio);
+        submit_id = filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height,
+                                                           downsample_ratio);
     }
-    maybe_adapt_inference_size(filter);
-    if (submitted) {
+
+    if (submit_id != 0) {
         if (!filter->logged_first_submit) {
             blog(LOG_INFO, "[frackground] Submitted raw frame for inference: %ux%u -> %dx%d", frame->width,
                  frame->height, output_width, output_height);
             filter->logged_first_submit = true;
         }
+        // Keep the matte locked 1:1 with the outgoing camera frame whenever CUDA
+        // inference is fast enough to stay realtime, eliminating motion lag.
+        if (filter->inference_worker->using_cuda()) {
+            const int last_ms = filter->inference_worker->last_inference_ms();
+            if (last_ms > 0 && last_ms <= 26)
+                filter->inference_worker->wait_for_submit(submit_id, 30);
+        }
+        maybe_adapt_inference_size(filter);
         filter->raw_frame_grace = 120;
     } else if (!filter->logged_submit_dropped) {
         blog(LOG_WARNING, "[frackground] Raw frame submission dropped: model_loaded=%s expected=%zu",
@@ -789,57 +825,6 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
     }
 
     return frame;
-}
-
-static void submit_source_frame_for_inference(FrackgroundFilter *filter, obs_source_t *target)
-{
-    if (!filter || !target || !filter->inference_worker || !filter->inference_worker->model_loaded())
-        return;
-
-    obs_source_frame *frame = obs_source_get_frame(target);
-    if (!frame) {
-        if (!filter->logged_no_source_frame) {
-            blog(LOG_INFO, "[frackground] Target source did not provide an async frame for direct inference");
-            filter->logged_no_source_frame = true;
-        }
-        return;
-    }
-
-    if (frame_format_supported(frame->format) && frame_planes_available(frame)) {
-        const auto [output_width, output_height] = inference_size_for(frame, filter->model_config);
-        if (output_width > 0 && output_height > 0) {
-            const float downsample_ratio = filter->model_config.model_type == ModelType::Rvm
-                                               ? rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width,
-                                                                         output_height)
-                                               : 1.0f;
-            bool submitted = false;
-            if (filter->model_config.model_type == ModelType::Rvm && frame->format == VIDEO_FORMAT_BGR3 &&
-                output_width == static_cast<int>(frame->width) && output_height == static_cast<int>(frame->height)) {
-                std::vector<uint16_t> fp16(static_cast<size_t>(3 * output_width * output_height));
-                convert_bgr3_to_fp16_chw(frame->data[0], frame->linesize[0], output_width, output_height, fp16.data());
-                submitted = filter->inference_worker->submit_frame_fp16(std::move(fp16), output_width, output_height,
-                                                                        downsample_ratio);
-            } else {
-                auto rgb = convert_frame_to_rgb_chw(frame, output_width, output_height);
-                submitted = filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height,
-                                                                   downsample_ratio);
-            }
-            if (submitted) {
-                if (!filter->logged_first_submit) {
-                    blog(LOG_INFO, "[frackground] Submitted source frame for inference: %ux%u -> %dx%d", frame->width,
-                         frame->height, output_width, output_height);
-                    filter->logged_first_submit = true;
-                }
-                filter->raw_frame_grace = 120;
-            }
-        }
-    } else if (!filter->logged_unsupported_source_frame) {
-        blog(LOG_WARNING, "[frackground] Target source frame format unsupported or incomplete: format=%d planes=%s %ux%u",
-             static_cast<int>(frame->format), frame_planes_available(frame) ? "yes" : "no", frame->width, frame->height);
-        filter->logged_unsupported_source_frame = true;
-    }
-
-    obs_source_release_frame(target, frame);
 }
 
 static void update_matte_texture(FrackgroundFilter *filter)
@@ -853,7 +838,8 @@ static void update_matte_texture(FrackgroundFilter *filter)
 
     int matte_width = 0;
     int matte_height = 0;
-    if (!filter->inference_worker->latest_matte_u8(matte_width, matte_height, filter->matte_upload)) {
+    bool is_rgba = false;
+    if (!filter->inference_worker->latest_matte_bytes(matte_width, matte_height, filter->matte_upload, is_rgba)) {
         if (filter->inference_worker->model_loaded() && !filter->logged_no_latest_matte) {
             blog(LOG_INFO, "[frackground] No latest matte available on render thread yet");
             filter->logged_no_latest_matte = true;
@@ -861,37 +847,43 @@ static void update_matte_texture(FrackgroundFilter *filter)
         return;
     }
 
-    if (matte_width <= 0 || matte_height <= 0 ||
-        filter->matte_upload.size() != static_cast<size_t>(matte_width) * static_cast<size_t>(matte_height))
+    const size_t expected_bytes =
+        static_cast<size_t>(matte_width) * static_cast<size_t>(matte_height) * (is_rgba ? 4u : 1u);
+    if (matte_width <= 0 || matte_height <= 0 || filter->matte_upload.size() != expected_bytes)
         return;
 
     const uint32_t width = static_cast<uint32_t>(matte_width);
     const uint32_t height = static_cast<uint32_t>(matte_height);
+    const enum gs_color_format fmt = is_rgba ? GS_RGBA : GS_R8;
+    const uint32_t linesize = is_rgba ? (width * 4u) : width;
 
-    if (!filter->matte_texture || filter->matte_width != width || filter->matte_height != height) {
+    if (!filter->matte_texture || filter->matte_width != width || filter->matte_height != height ||
+        filter->matte_is_rgba != is_rgba) {
         if (filter->matte_texture)
             gs_texture_destroy(filter->matte_texture);
 
         const uint8_t *data = filter->matte_upload.data();
-        filter->matte_texture = gs_texture_create(width, height, GS_R8, 1, &data, GS_DYNAMIC);
+        filter->matte_texture = gs_texture_create(width, height, fmt, 1, &data, GS_DYNAMIC);
         if (!filter->matte_texture && !filter->logged_matte_texture_failed) {
             blog(LOG_ERROR, "[frackground] Failed to create matte texture: %ux%u", width, height);
             filter->logged_matte_texture_failed = true;
         }
         filter->matte_width = width;
         filter->matte_height = height;
+        filter->matte_is_rgba = is_rgba;
     } else {
-        gs_texture_set_image(filter->matte_texture, filter->matte_upload.data(), width, false);
+        gs_texture_set_image(filter->matte_texture, filter->matte_upload.data(), linesize, false);
     }
 
     filter->last_uploaded_matte_sequence = matte_sequence;
 
     if (!filter->logged_first_matte) {
-        blog(LOG_INFO, "[frackground] Uploaded first matte texture: %ux%u seq=%llu", width, height,
-             static_cast<unsigned long long>(matte_sequence));
+        blog(LOG_INFO, "[frackground] Uploaded first matte texture: %ux%u %s seq=%llu", width, height,
+             is_rgba ? "RGBA" : "R8", static_cast<unsigned long long>(matte_sequence));
         filter->logged_first_matte = true;
-    } else if (++filter->matte_upload_log_count % 10 == 0) {
-        blog(LOG_INFO, "[frackground] Uploaded matte texture seq=%llu", static_cast<unsigned long long>(matte_sequence));
+    } else if (!filter->published_warm_status) {
+        publish_runtime_status(filter);
+        filter->published_warm_status = true;
     }
 }
 
@@ -909,108 +901,6 @@ static void reset_stage_surfaces(FrackgroundFilter *filter)
     filter->stage_index = 0;
     filter->stage_valid[0] = false;
     filter->stage_valid[1] = false;
-}
-
-static bool ensure_stage_surfaces(FrackgroundFilter *filter, uint32_t width, uint32_t height)
-{
-    if (filter->stage_surfaces[0] && filter->stage_surfaces[1] && filter->stage_width == width &&
-        filter->stage_height == height)
-        return true;
-
-    reset_stage_surfaces(filter);
-    filter->stage_surfaces[0] = gs_stagesurface_create(width, height, GS_RGBA);
-    filter->stage_surfaces[1] = gs_stagesurface_create(width, height, GS_RGBA);
-    filter->stage_width = width;
-    filter->stage_height = height;
-
-    if (!filter->stage_surfaces[0] || !filter->stage_surfaces[1]) {
-        reset_stage_surfaces(filter);
-        return false;
-    }
-
-    return true;
-}
-
-static void submit_staged_texture_frame(FrackgroundFilter *filter, uint32_t width, uint32_t height)
-{
-    if (!filter->inference_worker || !filter->inference_worker->model_loaded())
-        return;
-
-    const int read_index = filter->stage_index;
-    if (!filter->stage_valid[read_index]) {
-        if (!filter->logged_stage_wait) {
-            blog(LOG_INFO, "[frackground] Waiting for staged texture readback");
-            filter->logged_stage_wait = true;
-        }
-        return;
-    }
-
-    uint8_t *data = nullptr;
-    uint32_t linesize = 0;
-    if (!gs_stagesurface_map(filter->stage_surfaces[read_index], &data, &linesize)) {
-        if (!filter->logged_stage_map_failed) {
-            blog(LOG_WARNING, "[frackground] Failed to map staged texture readback");
-            filter->logged_stage_map_failed = true;
-        }
-        return;
-    }
-
-    if (!filter->logged_stage_ready) {
-        blog(LOG_INFO, "[frackground] Mapped staged texture readback: %ux%u linesize=%u", width, height, linesize);
-        filter->logged_stage_ready = true;
-    }
-
-    const auto [output_width, output_height] = inference_size_for_dimensions(static_cast<int>(width), static_cast<int>(height),
-                                                                             filter->model_config);
-    if (output_width > 0 && output_height > 0) {
-        auto rgb = convert_rgba_texture_data_to_rgb_chw(data, linesize, static_cast<int>(width), static_cast<int>(height),
-                                                        output_width, output_height);
-        const float downsample_ratio = filter->model_config.model_type == ModelType::Rvm
-                                           ? rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width,
-                                                                     output_height)
-                                           : 1.0f;
-        if (filter->inference_worker->submit_frame(std::move(rgb), output_width, output_height, downsample_ratio) &&
-            !filter->logged_first_submit) {
-            blog(LOG_INFO, "[frackground] Submitted rendered texture for inference: %ux%u -> %dx%d", width, height,
-                 output_width, output_height);
-            filter->logged_first_submit = true;
-        } else if (++filter->submit_log_count % 60 == 0) {
-            blog(LOG_INFO, "[frackground] Submitted rendered texture frame count=%d", filter->submit_log_count);
-        }
-    }
-
-    gs_stagesurface_unmap(filter->stage_surfaces[read_index]);
-}
-
-static gs_texture_t *render_target_to_texture(FrackgroundFilter *filter, obs_source_t *target, uint32_t width,
-                                              uint32_t height, bool submit_for_inference)
-{
-    if (!filter->source_render)
-        filter->source_render = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-
-    if (!filter->source_render || !gs_texrender_begin(filter->source_render, width, height))
-        return nullptr;
-
-    const vec4 clear_color = {0.0f, 0.0f, 0.0f, 0.0f};
-    gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
-    gs_ortho(0.0f, static_cast<float>(width), 0.0f, static_cast<float>(height), -100.0f, 100.0f);
-    obs_source_video_render(target);
-    gs_texrender_end(filter->source_render);
-
-    gs_texture_t *texture = gs_texrender_get_texture(filter->source_render);
-    if (!texture)
-        return nullptr;
-
-    if (submit_for_inference && ensure_stage_surfaces(filter, width, height)) {
-        const int write_index = filter->stage_index;
-        gs_stage_texture(filter->stage_surfaces[write_index], texture);
-        filter->stage_valid[write_index] = true;
-
-        filter->stage_index = 1 - write_index;
-        submit_staged_texture_frame(filter, width, height);
-    }
-
-    return texture;
 }
 
 static void *filter_create(obs_data_t *settings, obs_source_t *source)
@@ -1066,7 +956,8 @@ static void filter_destroy(void *data)
 static void filter_defaults(obs_data_t *settings)
 {
     obs_data_set_default_string(settings, "subject", "human");
-    obs_data_set_default_double(settings, "edge_softness", 0.5);
+    obs_data_set_default_string(settings, "quality", "high");
+    obs_data_set_default_double(settings, "edge_softness", 0.08);
     obs_data_set_default_bool(settings, "debug_view", false);
     obs_data_set_default_string(settings, "runtime_status", "Starting...");
     obs_data_set_default_string(settings, "runtime_status_tip", "Hover after the filter has run for a moment.");
@@ -1082,6 +973,14 @@ static obs_properties_t *filter_properties(void *data)
     obs_property_list_add_string(subject, obs_module_text("SubjectHuman"), "human");
     if (bundled_model_exists("MaskRCNN-12-int8.onnx"))
         obs_property_list_add_string(subject, obs_module_text("SubjectDog"), "dog");
+
+    if (bundled_model_exists("rvm_resnet50_fp16.onnx")) {
+        obs_property_t *quality = obs_properties_add_list(props, "quality", obs_module_text("Quality"),
+                                                          OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+        obs_property_list_add_string(quality, obs_module_text("QualityHigh"), "high");
+        obs_property_list_add_string(quality, obs_module_text("QualityFast"), "fast");
+    }
+
     obs_properties_add_float_slider(props, "edge_softness", obs_module_text("EdgeSoftness"), 0.0, 1.0,
                                      0.01);
     obs_property_t *status = obs_properties_add_text(props, "runtime_status", obs_module_text("Status"),

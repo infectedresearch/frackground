@@ -350,10 +350,10 @@ bool OnnxBackend::Impl::run_rvm_bound(const uint16_t *src_fp16, size_t count, in
 
         result.width = static_cast<int>(alpha_shape[3]);
         result.height = static_cast<int>(alpha_shape[2]);
-        const size_t alpha_values = static_cast<size_t>(result.width * result.height);
-        result.alpha.resize(alpha_values);
-        convert_f16_to_f32(outputs[static_cast<size_t>(pha_index)].GetTensorData<uint16_t>(), result.alpha.data(),
-                           alpha_values);
+        const size_t alpha_values = static_cast<size_t>(result.width) * static_cast<size_t>(result.height);
+        result.alpha_u8.resize(alpha_values);
+        pack_pha_f16_to_u8(outputs[static_cast<size_t>(pha_index)].GetTensorData<uint16_t>(), result.width,
+                           result.height, result.alpha_u8.data());
 
         bound_outputs = std::move(outputs);
         bound_pha_index = pha_index;
@@ -622,12 +622,13 @@ bool OnnxBackend::run_rvm_frame(const std::vector<float> &rgb_chw, int width, in
 
         result.width = static_cast<int>(alpha_shape[3]);
         result.height = static_cast<int>(alpha_shape[2]);
-        const size_t alpha_values = static_cast<size_t>(result.width * result.height);
-        result.alpha.resize(alpha_values);
+        const size_t alpha_values = static_cast<size_t>(result.width) * static_cast<size_t>(result.height);
+        result.alpha_u8.resize(alpha_values);
 
         if (fp16) {
             const auto *alpha = outputs[1].GetTensorData<Ort::Float16_t>();
-            convert_f16_to_f32(reinterpret_cast<const uint16_t *>(alpha), result.alpha.data(), alpha_values);
+            pack_pha_f16_to_u8(reinterpret_cast<const uint16_t *>(alpha), result.width, result.height,
+                               result.alpha_u8.data());
 
             for (size_t i = 0; i < impl_->rec_fp16.size(); ++i) {
                 auto rec_info = outputs[i + 2].GetTensorTypeAndShapeInfo();
@@ -638,7 +639,7 @@ bool OnnxBackend::run_rvm_frame(const std::vector<float> &rgb_chw, int width, in
             }
         } else {
             const auto *alpha = outputs[1].GetTensorData<float>();
-            std::copy(alpha, alpha + alpha_values, result.alpha.begin());
+            pack_pha_f32_to_u8(alpha, result.width, result.height, result.alpha_u8.data());
 
             for (size_t i = 0; i < impl_->rec_fp32.size(); ++i) {
                 auto rec_info = outputs[i + 2].GetTensorTypeAndShapeInfo();

@@ -6,9 +6,11 @@
 #include <obs-module.h>
 
 #include "inference_worker.hpp"
+#include "depth_worker.hpp"
 #include "fp16_convert.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -39,16 +41,24 @@ struct FrackgroundFilter {
     obs_weak_source_t *bg_weak_source = nullptr;
     gs_stagesurf_t *stage_surfaces[2] = {nullptr, nullptr};
     gs_texture_t *matte_texture = nullptr;
+    gs_texture_t *normal_ao_texture = nullptr;
     std::unique_ptr<InferenceWorker> inference_worker;
+    std::unique_ptr<DepthWorker> depth_worker;
     std::string model_path;
+    std::string depth_model_path;
     ModelRuntimeConfig model_config;
     std::vector<uint8_t> matte_upload;
+    std::vector<uint8_t> normal_ao_upload;
+    std::array<float, 4> orig_light_sh{1.0f, 0.0f, 0.0f, 0.0f};
     uint32_t matte_width = 0;
     uint32_t matte_height = 0;
+    uint32_t normal_ao_width = 0;
+    uint32_t normal_ao_height = 0;
     bool matte_is_rgba = false;
     uint32_t stage_width = 0;
     uint32_t stage_height = 0;
     uint64_t last_uploaded_matte_sequence = 0;
+    uint64_t last_uploaded_depth_sequence = 0;
     int stage_index = 0;
     int raw_frame_grace = 0;
     int bg_resolve_cooldown = 0;
@@ -475,6 +485,13 @@ static void filter_update(void *data, obs_data_t *settings)
     if (filter->inference_worker)
         filter->inference_worker->configure(filter->model_path, filter->prefer_cuda, filter->model_config);
 
+    filter->depth_model_path = module_file_string("dav2_small_fp16.onnx");
+    if (filter->depth_worker) {
+        const bool depth_enabled = !dog_mode && filter->scene_match > 0.001f && !filter->depth_model_path.empty() &&
+                                   filter->inference_worker && filter->inference_worker->cuda_available();
+        filter->depth_worker->configure(filter->depth_model_path, depth_enabled);
+    }
+
     publish_runtime_status(filter);
 }
 
@@ -733,6 +750,31 @@ static std::vector<float> convert_frame_to_rgb_chw(const obs_source_frame *frame
     return rgb;
 }
 
+static std::vector<uint8_t> convert_frame_to_rgb_u8(const obs_source_frame *frame, int out_w, int out_h)
+{
+    std::vector<uint8_t> out(static_cast<size_t>(3 * out_w * out_h));
+    const float scale_x = static_cast<float>(frame->width) / static_cast<float>(out_w);
+    const float scale_y = static_cast<float>(frame->height) / static_cast<float>(out_h);
+    const int max_x = static_cast<int>(frame->width) - 1;
+    const int max_y = static_cast<int>(frame->height) - 1;
+
+    for (int y = 0; y < out_h; ++y) {
+        int sy = std::min(static_cast<int>((static_cast<float>(y) + 0.5f) * scale_y), max_y);
+        if (frame->flip)
+            sy = max_y - sy;
+        uint8_t *dst = out.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) * 3;
+        for (int x = 0; x < out_w; ++x) {
+            const int sx = std::min(static_cast<int>((static_cast<float>(x) + 0.5f) * scale_x), max_x);
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            sample_frame_rgb(frame, sx, sy, r, g, b);
+            dst[static_cast<size_t>(x) * 3 + 0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+            dst[static_cast<size_t>(x) * 3 + 1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+            dst[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+        }
+    }
+    return out;
+}
+
 static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
 {
     auto *filter = static_cast<FrackgroundFilter *>(data);
@@ -818,6 +860,22 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
         // across filter_video, so blocking here stalls OBS's graphics thread.
         maybe_adapt_inference_size(filter);
         filter->raw_frame_grace = 120;
+
+        // Feed compact 392x224 frame to the async 3D depth worker (~30 Hz) when
+        // background lighting matching is enabled.
+        if (filter->depth_worker && filter->scene_match > 0.001f && filter->depth_worker->ready_for_frame()) {
+            auto rgb_small = convert_frame_to_rgb_u8(frame, DepthWorker::kDepthWidth, DepthWorker::kDepthHeight);
+            std::vector<uint8_t> matte_copy;
+            int mw = 0, mh = 0;
+            bool is_rgba = false;
+            if (filter->inference_worker->latest_matte_bytes(mw, mh, matte_copy, is_rgba) && !is_rgba) {
+                filter->depth_worker->submit_rgb_u8(std::move(rgb_small), DepthWorker::kDepthWidth,
+                                                    DepthWorker::kDepthHeight, std::move(matte_copy), mw, mh);
+            } else {
+                filter->depth_worker->submit_rgb_u8(std::move(rgb_small), DepthWorker::kDepthWidth,
+                                                    DepthWorker::kDepthHeight, {}, 0, 0);
+            }
+        }
     } else if (!filter->logged_submit_dropped) {
         blog(LOG_WARNING, "[frackground] Raw frame submission dropped: model_loaded=%s expected=%zu",
              filter->inference_worker->model_loaded() ? "yes" : "no",
@@ -888,6 +946,38 @@ static void update_matte_texture(FrackgroundFilter *filter)
     }
 }
 
+static void update_normal_ao_texture(FrackgroundFilter *filter)
+{
+    if (!filter->depth_worker || !filter->depth_worker->active())
+        return;
+
+    const uint64_t seq = filter->depth_worker->latest_sequence();
+    if (seq == 0 || seq == filter->last_uploaded_depth_sequence)
+        return;
+
+    int w = 0, h = 0;
+    if (!filter->depth_worker->latest_normal_ao(w, h, filter->normal_ao_upload, filter->orig_light_sh))
+        return;
+
+    if (w <= 0 || h <= 0 || filter->normal_ao_upload.size() != static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
+        return;
+
+    const uint32_t uw = static_cast<uint32_t>(w);
+    const uint32_t uh = static_cast<uint32_t>(h);
+    if (!filter->normal_ao_texture || filter->normal_ao_width != uw || filter->normal_ao_height != uh) {
+        if (filter->normal_ao_texture)
+            gs_texture_destroy(filter->normal_ao_texture);
+        const uint8_t *data = filter->normal_ao_upload.data();
+        filter->normal_ao_texture = gs_texture_create(uw, uh, GS_RGBA, 1, &data, GS_DYNAMIC);
+        filter->normal_ao_width = uw;
+        filter->normal_ao_height = uh;
+    } else {
+        gs_texture_set_image(filter->normal_ao_texture, filter->normal_ao_upload.data(), uw * 4u, false);
+    }
+
+    filter->last_uploaded_depth_sequence = seq;
+}
+
 static void reset_stage_surfaces(FrackgroundFilter *filter)
 {
     for (auto *&surface : filter->stage_surfaces) {
@@ -909,6 +999,7 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
     auto filter = std::make_unique<FrackgroundFilter>();
     filter->source = source;
     filter->inference_worker = std::make_unique<InferenceWorker>();
+    filter->depth_worker = std::make_unique<DepthWorker>();
 
     std::ostringstream provider_list;
     const auto &providers = filter->inference_worker->providers();
@@ -925,6 +1016,7 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
          "[frackground] MIGraphX execution provider %s",
          filter->inference_worker->migraphx_available() ? "available" : "not available");
     filter->inference_worker->start();
+    filter->depth_worker->start();
 
     obs_enter_graphics();
     load_effect(filter.get());
@@ -956,6 +1048,8 @@ static void filter_destroy(void *data)
     reset_stage_surfaces(filter);
     if (filter->matte_texture)
         gs_texture_destroy(filter->matte_texture);
+    if (filter->normal_ao_texture)
+        gs_texture_destroy(filter->normal_ao_texture);
     obs_leave_graphics();
 
     delete filter;
@@ -1173,6 +1267,7 @@ static void filter_render(void *data, gs_effect_t *)
     }
 
     update_matte_texture(filter);
+    update_normal_ao_texture(filter);
     gs_texture_t *bg_tex = filter->matte_texture ? render_bg_for_relight(filter, target) : nullptr;
 
     if (!obs_source_process_filter_begin(filter->source, GS_RGBA, OBS_NO_DIRECT_RENDERING)) {
@@ -1220,9 +1315,29 @@ static void filter_render(void *data, gs_effect_t *)
     if (use_bg_relight)
         gs_effect_set_float(use_bg_relight, bg_tex ? 1.0f : 0.0f);
 
+    const bool has_3d = filter->normal_ao_texture && filter->depth_worker && filter->depth_worker->active();
+    gs_eparam_t *use_3d_normals = gs_effect_get_param_by_name(filter->effect, "use_3d_normals");
+    if (use_3d_normals)
+        gs_effect_set_float(use_3d_normals, has_3d ? 1.0f : 0.0f);
+
+    gs_eparam_t *orig_sh_param = gs_effect_get_param_by_name(filter->effect, "orig_light_sh");
+    if (orig_sh_param) {
+        struct vec4 sh = {filter->orig_light_sh[0], filter->orig_light_sh[1], filter->orig_light_sh[2],
+                          filter->orig_light_sh[3]};
+        gs_effect_set_vec4(orig_sh_param, &sh);
+    }
+
     gs_eparam_t *matte_param = gs_effect_get_param_by_name(filter->effect, "matte");
     if (matte_param && filter->matte_texture)
         gs_effect_set_texture(matte_param, filter->matte_texture);
+
+    gs_eparam_t *normal_ao_param = gs_effect_get_param_by_name(filter->effect, "normal_ao");
+    if (normal_ao_param) {
+        if (has_3d)
+            gs_effect_set_texture(normal_ao_param, filter->normal_ao_texture);
+        else if (filter->matte_texture)
+            gs_effect_set_texture(normal_ao_param, filter->matte_texture);
+    }
 
     gs_eparam_t *bg_param = gs_effect_get_param_by_name(filter->effect, "bg_image");
     if (bg_param) {

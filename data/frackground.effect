@@ -56,10 +56,29 @@ float3 lin_to_srgb(float3 c)
     return pow(saturate(c), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
 }
 
-float wrap_lambert_tight(float ndotl)
+float wrap_lambert_dir(float ndotl)
 {
-    float t = saturate((ndotl + 0.12) / 1.12);
+    float t = saturate((ndotl + 0.30) / 1.30);
     return t * t * (3.0 - 2.0 * t);
+}
+
+// Returns float4(diff_weight, rim_weight, dir_xy.x, dir_xy.y) for a 3D spatial room probe.
+// Uses inverse-square distance falloff and distance-independent spherical elevation so:
+//   - leaning close to a lamp lights the facing cheek strongly and drops the away cheek into shadow,
+//   - directly blocking a lamp shades the front of your face while backlighting the silhouette rim.
+float4 eval_spatial_weights(float2 uv, float3 N, float2 probe_uv, float weight_scale)
+{
+    float2 delta_xy = float2((probe_uv.x - uv.x) * 1.777, probe_uv.y - uv.y);
+    float d_xy = length(delta_xy);
+    float atten = (0.14 / (d_xy * d_xy * 1.8 + 0.09)) * weight_scale;
+    float is_side = smoothstep(0.05, 0.16, d_xy);
+    float side_z = lerp(-0.85, -0.06, is_side);
+    float xy_scale = sqrt(max(1.0 - side_z * side_z, 0.0));
+    float2 dir_xy = d_xy > 0.0001 ? (delta_xy / d_xy) : float2(0.0, 0.0);
+    float3 L = float3(dir_xy * xy_scale, side_z);
+    float diff_w = wrap_lambert_dir(dot(N, L)) * atten;
+    float rim_w = saturate(dot(N.xy, dir_xy)) * atten;
+    return float4(diff_w, rim_w, dir_xy.x, dir_xy.y);
 }
 
 float3 sample_bg_smooth_blur(float2 uv)
@@ -124,15 +143,25 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
     float strength = scene_match;
 
     // Sample 8 probes from the temporally-smoothed background (bg_smooth, ~0.85s EMA)
-    // so animated lamps, flickering flames, or falling snow never strobe front lighting!
-    float3 s0 = bg_smooth.Sample(linear_clamp, float2(0.18, 0.22)).rgb;
-    float3 s1 = bg_smooth.Sample(linear_clamp, float2(0.28, 0.48)).rgb;
-    float3 s2 = bg_smooth.Sample(linear_clamp, float2(0.20, 0.78)).rgb;
-    float3 s3 = bg_smooth.Sample(linear_clamp, float2(0.82, 0.22)).rgb;
-    float3 s4 = bg_smooth.Sample(linear_clamp, float2(0.75, 0.48)).rgb;
-    float3 s5 = bg_smooth.Sample(linear_clamp, float2(0.80, 0.78)).rgb;
-    float3 s6 = bg_smooth.Sample(linear_clamp, float2(0.50, 0.14)).rgb;
-    float3 s7 = bg_smooth.Sample(linear_clamp, float2(0.50, 0.85)).rgb;
+    // positioned at their real 2D room coordinates so moving near a lamp updates both
+    // light direction AND inverse-square falloff per pixel!
+    float2 p0 = float2(0.18, 0.22);
+    float2 p1 = float2(0.24, 0.42);
+    float2 p2 = float2(0.20, 0.76);
+    float2 p3 = float2(0.82, 0.22);
+    float2 p4 = float2(0.78, 0.46);
+    float2 p5 = float2(0.80, 0.76);
+    float2 p6 = float2(0.50, 0.14);
+    float2 p7 = float2(0.50, 0.85);
+
+    float3 s0 = bg_smooth.Sample(linear_clamp, p0).rgb;
+    float3 s1 = bg_smooth.Sample(linear_clamp, p1).rgb;
+    float3 s2 = bg_smooth.Sample(linear_clamp, p2).rgb;
+    float3 s3 = bg_smooth.Sample(linear_clamp, p3).rgb;
+    float3 s4 = bg_smooth.Sample(linear_clamp, p4).rgb;
+    float3 s5 = bg_smooth.Sample(linear_clamp, p5).rgb;
+    float3 s6 = bg_smooth.Sample(linear_clamp, p6).rgb;
+    float3 s7 = bg_smooth.Sample(linear_clamp, p7).rgb;
 
     // 4 outer corner probes from bg_smooth for rock-steady black floor & dynamic span
     float3 e0 = bg_smooth.Sample(linear_clamp, float2(0.08, 0.10)).rgb;
@@ -194,69 +223,44 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
     float3 c6 = srgb_to_lin(s6);
     float3 c7 = srgb_to_lin(s7);
 
-    // True back-hemisphere light vectors (negative Z = behind subject!):
-    // A lamp behind your head illuminates grazing side/back-facing normals (ear, hair,
-    // back of jaw, shoulder ridge), NOT the front of your face facing the camera!
-    float3 d0 = normalize(float3(-0.82, -0.42, -0.38));
-    float3 d1 = normalize(float3(-0.88,  0.00, -0.47));
-    float3 d2 = normalize(float3(-0.78,  0.42, -0.46));
-    float3 d3 = normalize(float3( 0.82, -0.42, -0.38));
-    float3 d4 = normalize(float3( 0.88,  0.00, -0.47));
-    float3 d5 = normalize(float3( 0.78,  0.42, -0.46));
-    float3 d6 = normalize(float3( 0.00, -0.82, -0.57));
-    float3 d7 = normalize(float3( 0.00,  0.70,  0.71)); // soft bounce from desk/table in front
+    // True per-pixel 3D spatial light transport: each probe radiates from its exact
+    // room position (p0..p7) with inverse-square distance falloff and directional
+    // light-side vs shadow-side shading.
+    float3 side_diff = float3(0.0, 0.0, 0.0);
+    float3 rim_env = float3(0.0, 0.0, 0.0);
+    float dom_l = 0.0;
+    float2 dom_xy = float2(0.0, 0.0);
+    float4 sw;
+    float eff_l;
 
-    // Find the dominant bright light direction in the scene for 3D ray-marched cast shadows
-    float2 dom_xy = d0.xy;
-    float dom_l = rgb_luma(c0);
-    float pl;
-    pl = rgb_luma(c1); if (pl > dom_l) { dom_l = pl; dom_xy = d1.xy; }
-    pl = rgb_luma(c2); if (pl > dom_l) { dom_l = pl; dom_xy = d2.xy; }
-    pl = rgb_luma(c3); if (pl > dom_l) { dom_l = pl; dom_xy = d3.xy; }
-    pl = rgb_luma(c4); if (pl > dom_l) { dom_l = pl; dom_xy = d4.xy; }
-    pl = rgb_luma(c5); if (pl > dom_l) { dom_l = pl; dom_xy = d5.xy; }
-    pl = rgb_luma(c6); if (pl > dom_l) { dom_l = pl; dom_xy = d6.xy; }
+    sw = eval_spatial_weights(uv, N, p0, 1.00); side_diff += c0 * sw.x; rim_env += c0 * sw.y; eff_l = rgb_luma(c0) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p1, 1.00); side_diff += c1 * sw.x; rim_env += c1 * sw.y; eff_l = rgb_luma(c1) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p2, 1.00); side_diff += c2 * sw.x; rim_env += c2 * sw.y; eff_l = rgb_luma(c2) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p3, 1.00); side_diff += c3 * sw.x; rim_env += c3 * sw.y; eff_l = rgb_luma(c3) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p4, 1.00); side_diff += c4 * sw.x; rim_env += c4 * sw.y; eff_l = rgb_luma(c4) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p5, 1.00); side_diff += c5 * sw.x; rim_env += c5 * sw.y; eff_l = rgb_luma(c5) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p6, 0.85); side_diff += c6 * sw.x; rim_env += c6 * sw.y; eff_l = rgb_luma(c6) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p7, 0.40); side_diff += c7 * sw.x; rim_env += c7 * sw.y; eff_l = rgb_luma(c7) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
 
     float shadow_vis = 1.0;
-    if (use_3d_normals > 0.5 && dom_l > 0.04)
+    if (use_3d_normals > 0.5 && dom_l > 0.03)
         shadow_vis = trace_3d_shadow(uv, depth_here, dom_xy);
 
     float3 bg_avg_lin = (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7) * 0.125;
     float bg_l_lin = max(rgb_luma(bg_avg_lin), 0.008);
 
-    // 1. Soft, mostly neutral indirect room bounce on the FRONT of the face/body
-    //    (low 28% chroma keeps skin & dark clothing natural, never turning black hoodies
-    //    green/orange or strobing with a lamp sitting behind you).
+    // 1. Soft, low-chroma indirect room ambient fill (gentle enough that moving near a
+    //    bright light leaves the away-facing side of your face in genuine natural shadow!)
     float3 front_env = lerp(float3(bg_l_lin, bg_l_lin, bg_l_lin), bg_avg_lin, 0.28);
-    float front_facing = saturate(N.z * 0.75 + 0.25);
-    float3 front_bounce = front_env * (0.58 * front_facing);
+    float3 front_bounce = front_env * (0.34 * saturate(N.z * 0.50 + 0.50));
 
-    // 2. Direct grazing diffuse from the back-hemisphere lights (tight wrap ensures front-facing
-    //    surfaces get ~0 direct back-light; only side/grazing 3D contours pick up lamp/window tint!)
-    float3 side_diff = float3(0.0, 0.0, 0.0);
-    side_diff += c0 * wrap_lambert_tight(dot(N, d0));
-    side_diff += c1 * wrap_lambert_tight(dot(N, d1));
-    side_diff += c2 * wrap_lambert_tight(dot(N, d2));
-    side_diff += c3 * wrap_lambert_tight(dot(N, d3));
-    side_diff += c4 * wrap_lambert_tight(dot(N, d4));
-    side_diff += c5 * wrap_lambert_tight(dot(N, d5));
-    side_diff += c6 * wrap_lambert_tight(dot(N, d6));
-    side_diff += c7 * wrap_lambert_tight(dot(N, d7)) * 0.35;
+    // 2. Spatially attenuated directional diffuse (65% chroma preserves rich warm/cool split)
     float side_l = rgb_luma(side_diff);
-    side_diff = lerp(float3(side_l, side_l, side_l), side_diff, 0.55) * (0.34 * shadow_vis);
+    side_diff = lerp(float3(side_l, side_l, side_l), side_diff, 0.65) * (0.65 * shadow_vis);
 
-    // 3. Physically-based Fresnel back-rim & hair/edge backlight scatter!
-    //    Peaks ONLY on grazing 3D edges (N.z small) facing a bright light behind you.
+    // 3. Strictly directional Fresnel back-rim on grazing 3D edges facing the light
     float fresnel = pow(saturate(1.0 - N.z), 2.8);
-    float3 rim_env = float3(0.0, 0.0, 0.0);
-    rim_env += c0 * saturate(dot(N.xy, d0.xy) * 0.75 + 0.25);
-    rim_env += c1 * saturate(dot(N.xy, d1.xy) * 0.75 + 0.25);
-    rim_env += c2 * saturate(dot(N.xy, d2.xy) * 0.75 + 0.25);
-    rim_env += c3 * saturate(dot(N.xy, d3.xy) * 0.75 + 0.25);
-    rim_env += c4 * saturate(dot(N.xy, d4.xy) * 0.75 + 0.25);
-    rim_env += c5 * saturate(dot(N.xy, d5.xy) * 0.75 + 0.25);
-    rim_env += c6 * saturate(dot(N.xy, d6.xy) * 0.75 + 0.25);
-    rim_env *= 0.20;
+    rim_env *= 0.22;
 
     // 4. Local direct occlusion backlight: use 80% bg_smooth + 20% live bg_image ONLY for
     //    subtle hair/silhouette edge translucency (never strobing the front of your face!)
@@ -265,13 +269,13 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
     float3 bg_local_lin = lerp(bg_local_smooth, bg_local_live, 0.20);
     float local_bright_smooth = smoothstep(0.12, 0.65, rgb_luma(bg_local_smooth));
     float local_bright_edge = smoothstep(0.10, 0.60, rgb_luma(bg_local_lin));
-    // Gentle silhouette darkening on front-facing center when strongly backlit
-    float backlit_shade = 1.0 - local_bright_smooth * saturate(N.z) * (0.20 * strength);
+    // Gentle silhouette darkening on front-facing center when directly blocking a bright light
+    float backlit_shade = 1.0 - local_bright_smooth * saturate(N.z) * (0.24 * strength);
 
-    // Gentle, rock-steady room exposure match
+    // Gentle, rock-steady room exposure match + hue-preserving highlight compression
     float target_exp = clamp(pow(bg_l_lin / 0.09, 0.18), 0.72, 1.12);
     float3 total_irrad = front_bounce + side_diff;
-    float irrad_ref = max(rgb_luma(front_env * 0.62), 0.008);
+    float irrad_ref = max(rgb_luma(front_env * 0.70), 0.008);
 
     // Gentle SH de-lighting removes part of original studio/monitor directional key light
     float delight = 1.0;
@@ -280,7 +284,10 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
         delight = pow(s_orig, -0.30 * strength);
     }
 
-    float3 L_target = (total_irrad / irrad_ref) * (target_exp * ao * backlit_shade);
+    float3 L_raw = (total_irrad / irrad_ref) * (target_exp * ao * backlit_shade);
+    float L_raw_l = max(rgb_luma(L_raw), 0.0001);
+    float L_comp_l = (L_raw_l / (1.0 + L_raw_l * 0.45)) * 1.38;
+    float3 L_target = L_raw * (L_comp_l / L_raw_l);
 
     // Pure linear multiplicative diffuse transport (dark clothes stay true black, zero flicker!)
     float3 lit_diffuse = fg_lin * delight * lerp(float3(1.0, 1.0, 1.0), L_target, strength);

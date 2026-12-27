@@ -11,10 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
@@ -33,6 +35,17 @@ namespace {
 constexpr const char *kFilterId = "obs_frackground_filter";
 constexpr const char *kEffectFile = "frackground.effect";
 
+struct FrameSyncEntry {
+    uint64_t submit_id = 0;
+    enum video_format format = VIDEO_FORMAT_NONE;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool flip = false;
+    std::array<std::vector<uint8_t>, 3> planes;
+    std::array<uint32_t, 3> row_bytes{0, 0, 0};
+    std::array<uint32_t, 3> row_counts{0, 0, 0};
+};
+
 struct FrackgroundFilter {
     obs_source_t *source = nullptr;
     gs_effect_t *effect = nullptr;
@@ -50,6 +63,8 @@ struct FrackgroundFilter {
     ModelRuntimeConfig model_config;
     std::vector<uint8_t> matte_upload;
     std::vector<uint8_t> normal_ao_upload;
+    std::deque<FrameSyncEntry> frame_ring;
+    std::atomic<uint64_t> displayed_submit_id{0};
     std::array<float, 4> orig_light_sh{1.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> fg_tone_stats{0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t matte_width = 0;
@@ -480,6 +495,8 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->logged_filter_video_ready = false;
     filter->logged_submit_dropped = false;
     filter->last_uploaded_matte_sequence = 0;
+    filter->frame_ring.clear();
+    filter->displayed_submit_id.store(0, std::memory_order_release);
     filter->matte_upload_log_count = 0;
     filter->submit_log_count = 0;
     filter->filter_video_log_count = 0;
@@ -763,6 +780,39 @@ static std::vector<uint8_t> convert_frame_to_rgb_u8(const obs_source_frame *fram
     const int max_x = static_cast<int>(frame->width) - 1;
     const int max_y = static_cast<int>(frame->height) - 1;
 
+    if (frame->format == VIDEO_FORMAT_NV12) {
+        const uint8_t *y_plane = frame->data[0];
+        const uint8_t *uv_plane = frame->data[1];
+        const size_t y_ls = frame->linesize[0];
+        const size_t uv_ls = frame->linesize[1];
+        const bool full = frame->full_range;
+        constexpr float inv255 = 1.0f / 255.0f;
+        const float uv_scale = full ? inv255 : (1.0f / 224.0f);
+        for (int y = 0; y < out_h; ++y) {
+            int sy = std::min(static_cast<int>((static_cast<float>(y) + 0.5f) * scale_y), max_y);
+            if (frame->flip)
+                sy = max_y - sy;
+            const uint8_t *y_row = y_plane + static_cast<size_t>(sy) * y_ls;
+            const uint8_t *uv_row = uv_plane + static_cast<size_t>(sy >> 1) * uv_ls;
+            uint8_t *dst = out.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) * 3;
+            for (int x = 0; x < out_w; ++x) {
+                const int sx = std::min(static_cast<int>((static_cast<float>(x) + 0.5f) * scale_x), max_x);
+                const float yv = full ? (static_cast<float>(y_row[sx]) * inv255)
+                                      : std::max(0.0f, (static_cast<float>(y_row[sx]) - 16.0f) / 219.0f);
+                const size_t uv_x = static_cast<size_t>(sx & ~1);
+                const float u = (static_cast<float>(uv_row[uv_x]) - 128.0f) * uv_scale;
+                const float v = (static_cast<float>(uv_row[uv_x + 1]) - 128.0f) * uv_scale;
+                const float r = std::clamp(yv + 1.5748f * v, 0.0f, 1.0f);
+                const float g = std::clamp(yv - 0.1873f * u - 0.4681f * v, 0.0f, 1.0f);
+                const float b = std::clamp(yv + 1.8556f * u, 0.0f, 1.0f);
+                dst[static_cast<size_t>(x) * 3 + 0] = static_cast<uint8_t>(r * 255.0f + 0.5f);
+                dst[static_cast<size_t>(x) * 3 + 1] = static_cast<uint8_t>(g * 255.0f + 0.5f);
+                dst[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>(b * 255.0f + 0.5f);
+            }
+        }
+        return out;
+    }
+
     for (int y = 0; y < out_h; ++y) {
         int sy = std::min(static_cast<int>((static_cast<float>(y) + 0.5f) * scale_y), max_y);
         if (frame->flip)
@@ -778,6 +828,93 @@ static std::vector<uint8_t> convert_frame_to_rgb_u8(const obs_source_frame *fram
         }
     }
     return out;
+}
+
+static bool describe_frame_planes(enum video_format format, uint32_t w, uint32_t h,
+                                  std::array<uint32_t, 3> &row_bytes, std::array<uint32_t, 3> &row_counts)
+{
+    row_bytes = {0, 0, 0};
+    row_counts = {0, 0, 0};
+    switch (format) {
+    case VIDEO_FORMAT_NV12:
+        row_bytes = {w, w, 0};
+        row_counts = {h, (h + 1) / 2, 0};
+        return true;
+    case VIDEO_FORMAT_I420:
+    case VIDEO_FORMAT_I40A:
+        row_bytes = {w, (w + 1) / 2, (w + 1) / 2};
+        row_counts = {h, (h + 1) / 2, (h + 1) / 2};
+        return true;
+    case VIDEO_FORMAT_I422:
+        row_bytes = {w, (w + 1) / 2, (w + 1) / 2};
+        row_counts = {h, h, h};
+        return true;
+    case VIDEO_FORMAT_YUY2:
+    case VIDEO_FORMAT_UYVY:
+    case VIDEO_FORMAT_YVYU:
+        row_bytes = {w * 2, 0, 0};
+        row_counts = {h, 0, 0};
+        return true;
+    case VIDEO_FORMAT_BGR3:
+        row_bytes = {w * 3, 0, 0};
+        row_counts = {h, 0, 0};
+        return true;
+    case VIDEO_FORMAT_RGBA:
+    case VIDEO_FORMAT_BGRA:
+    case VIDEO_FORMAT_BGRX:
+        row_bytes = {w * 4, 0, 0};
+        row_counts = {h, 0, 0};
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool capture_frame_sync_entry(const obs_source_frame *frame, uint64_t submit_id, FrameSyncEntry &entry)
+{
+    if (!describe_frame_planes(frame->format, frame->width, frame->height, entry.row_bytes, entry.row_counts))
+        return false;
+    entry.submit_id = submit_id;
+    entry.format = frame->format;
+    entry.width = frame->width;
+    entry.height = frame->height;
+    entry.flip = frame->flip;
+    for (int p = 0; p < 3; ++p) {
+        const uint32_t rb = entry.row_bytes[p];
+        const uint32_t rc = entry.row_counts[p];
+        if (rb == 0 || rc == 0) {
+            entry.planes[p].clear();
+            continue;
+        }
+        if (!frame->data[p] || frame->linesize[p] < rb)
+            return false;
+        entry.planes[p].resize(static_cast<size_t>(rb) * static_cast<size_t>(rc));
+        if (frame->linesize[p] == rb) {
+            std::memcpy(entry.planes[p].data(), frame->data[p], entry.planes[p].size());
+        } else {
+            for (uint32_t y = 0; y < rc; ++y)
+                std::memcpy(entry.planes[p].data() + static_cast<size_t>(y) * rb,
+                            frame->data[p] + static_cast<size_t>(y) * frame->linesize[p], rb);
+        }
+    }
+    return true;
+}
+
+static void write_frame_sync_entry(obs_source_frame *frame, const FrameSyncEntry &entry)
+{
+    for (int p = 0; p < 3; ++p) {
+        const uint32_t rb = entry.row_bytes[p];
+        const uint32_t rc = entry.row_counts[p];
+        if (rb == 0 || rc == 0 || !frame->data[p] || frame->linesize[p] < rb)
+            continue;
+        if (frame->linesize[p] == rb) {
+            std::memcpy(frame->data[p], entry.planes[p].data(), entry.planes[p].size());
+        } else {
+            for (uint32_t y = 0; y < rc; ++y)
+                std::memcpy(frame->data[p] + static_cast<size_t>(y) * frame->linesize[p],
+                            entry.planes[p].data() + static_cast<size_t>(y) * rb, rb);
+        }
+    }
 }
 
 static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
@@ -866,9 +1003,10 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
         maybe_adapt_inference_size(filter);
         filter->raw_frame_grace = 120;
 
-        // Feed compact 392x224 frame to the async 3D depth worker (~30 Hz) when
-        // background lighting matching is enabled.
-        if (filter->depth_worker && filter->scene_match > 0.001f && filter->depth_worker->ready_for_frame()) {
+        // Feed compact 392x224 frame to the async 3D depth worker (~20 Hz) once
+        // the primary RVM model is warmed up, avoiding startup CUDA contention.
+        if (filter->logged_first_matte && filter->depth_worker && filter->scene_match > 0.001f &&
+            filter->depth_worker->ready_for_frame()) {
             auto rgb_small = convert_frame_to_rgb_u8(frame, DepthWorker::kDepthWidth, DepthWorker::kDepthHeight);
             std::vector<uint8_t> matte_copy;
             int mw = 0, mh = 0;
@@ -879,6 +1017,41 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
             } else {
                 filter->depth_worker->submit_rgb_u8(std::move(rgb_small), DepthWorker::kDepthWidth,
                                                     DepthWorker::kDepthHeight, {}, 0, 0);
+            }
+        }
+
+        // Zero-blocking frame-synchronized delay ring: buffer the incoming frame
+        // and output the newest buffered frame whose matte has already finished,
+        // eliminating 1-frame motion trails without ever blocking filter_video!
+        if (!filter->frame_ring.empty()) {
+            const auto &front = filter->frame_ring.front();
+            if (front.format != frame->format || front.width != frame->width || front.height != frame->height ||
+                front.flip != frame->flip) {
+                filter->frame_ring.clear();
+                filter->displayed_submit_id.store(0, std::memory_order_release);
+            }
+        }
+
+        FrameSyncEntry cur_entry;
+        if (capture_frame_sync_entry(frame, submit_id, cur_entry)) {
+            filter->frame_ring.push_back(std::move(cur_entry));
+            while (filter->frame_ring.size() > 3)
+                filter->frame_ring.pop_front();
+
+            const uint64_t completed_id = filter->inference_worker->completed_submit_id();
+            int match_idx = -1;
+            for (int i = static_cast<int>(filter->frame_ring.size()) - 1; i >= 0; --i) {
+                if (filter->frame_ring[static_cast<size_t>(i)].submit_id <= completed_id) {
+                    match_idx = i;
+                    break;
+                }
+            }
+            if (match_idx >= 0) {
+                const auto &matched = filter->frame_ring[static_cast<size_t>(match_idx)];
+                write_frame_sync_entry(frame, matched);
+                filter->displayed_submit_id.store(matched.submit_id, std::memory_order_release);
+                filter->frame_ring.erase(filter->frame_ring.begin(),
+                                         filter->frame_ring.begin() + match_idx + 1);
             }
         }
     } else if (!filter->logged_submit_dropped) {
@@ -896,14 +1069,17 @@ static void update_matte_texture(FrackgroundFilter *filter)
     if (!filter->inference_worker)
         return;
 
-    const uint64_t matte_sequence = filter->inference_worker->latest_matte_sequence();
+    const uint64_t target_submit_id = filter->displayed_submit_id.load(std::memory_order_acquire);
+    const uint64_t matte_sequence = filter->inference_worker->matte_sequence_for_submit(target_submit_id);
     if (matte_sequence == 0 || matte_sequence == filter->last_uploaded_matte_sequence)
         return;
 
+    uint64_t matched_sequence = 0;
     int matte_width = 0;
     int matte_height = 0;
     bool is_rgba = false;
-    if (!filter->inference_worker->latest_matte_bytes(matte_width, matte_height, filter->matte_upload, is_rgba)) {
+    if (!filter->inference_worker->matte_for_submit(target_submit_id, matched_sequence, matte_width, matte_height,
+                                                    filter->matte_upload, is_rgba)) {
         if (filter->inference_worker->model_loaded() && !filter->logged_no_latest_matte) {
             blog(LOG_INFO, "[frackground] No latest matte available on render thread yet");
             filter->logged_no_latest_matte = true;

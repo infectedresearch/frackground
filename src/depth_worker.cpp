@@ -250,7 +250,7 @@ bool DepthWorker::ready_for_frame() const
     if (!running_ || !loaded_ || !enabled_)
         return false;
     const auto now = std::chrono::steady_clock::now();
-    return (now - last_submit_time_) >= std::chrono::milliseconds(30);
+    return (now - last_submit_time_) >= std::chrono::milliseconds(48);
 }
 
 bool DepthWorker::submit_rgb_u8(std::vector<uint8_t> rgb_u8, int width, int height, std::vector<uint8_t> matte_u8,

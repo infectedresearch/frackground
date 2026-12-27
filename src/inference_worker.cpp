@@ -284,6 +284,52 @@ uint64_t InferenceWorker::latest_matte_sequence() const
     return latest_matte_sequence_;
 }
 
+uint64_t InferenceWorker::completed_submit_id() const
+{
+    std::lock_guard lock(mutex_);
+    return completed_submit_id_;
+}
+
+uint64_t InferenceWorker::matte_sequence_for_submit(uint64_t target_submit_id) const
+{
+    std::lock_guard lock(mutex_);
+    if (matte_history_.empty())
+        return latest_matte_sequence_;
+    if (target_submit_id == 0)
+        return matte_history_.back().sequence;
+    for (auto it = matte_history_.rbegin(); it != matte_history_.rend(); ++it) {
+        if (it->submit_id <= target_submit_id)
+            return it->sequence;
+    }
+    return matte_history_.front().sequence;
+}
+
+bool InferenceWorker::matte_for_submit(uint64_t target_submit_id, uint64_t &out_sequence, int &width, int &height,
+                                       std::vector<uint8_t> &bytes, bool &is_rgba) const
+{
+    std::lock_guard lock(mutex_);
+    if (matte_history_.empty())
+        return false;
+    const MatteHistoryEntry *chosen = &matte_history_.back();
+    if (target_submit_id != 0) {
+        chosen = &matte_history_.front();
+        for (auto it = matte_history_.rbegin(); it != matte_history_.rend(); ++it) {
+            if (it->submit_id <= target_submit_id) {
+                chosen = &(*it);
+                break;
+            }
+        }
+    }
+    if (chosen->bytes.empty() || chosen->width <= 0 || chosen->height <= 0)
+        return false;
+    out_sequence = chosen->sequence;
+    width = chosen->width;
+    height = chosen->height;
+    is_rgba = chosen->is_rgba;
+    bytes.assign(chosen->bytes.begin(), chosen->bytes.end());
+    return true;
+}
+
 std::string InferenceWorker::status() const
 {
     std::lock_guard lock(mutex_);
@@ -413,6 +459,8 @@ void InferenceWorker::run()
                 last_inference_ms_ = 0;
                 latest_matte_ = {};
                 latest_matte_u8_.clear();
+                matte_history_.clear();
+                completed_submit_id_ = 0;
                 matte_u8_width_ = 0;
                 matte_u8_height_ = 0;
                 matte_is_rgba_ = false;
@@ -477,6 +525,16 @@ void InferenceWorker::run()
                     ++latest_matte_sequence_;
                     if (submit_id > completed_submit_id_)
                         completed_submit_id_ = submit_id;
+                    if (matte_history_.size() >= kMaxMatteHistory)
+                        matte_history_.pop_front();
+                    matte_history_.push_back(MatteHistoryEntry{
+                        submit_id,
+                        latest_matte_sequence_,
+                        matte_u8_width_,
+                        matte_u8_height_,
+                        matte_is_rgba_,
+                        latest_matte_u8_,
+                    });
                     status_ = "Inference ok; last frame " + std::to_string(elapsed_ms) + " ms";
                     if (!logged_inference_ok_) {
                         blog(LOG_INFO, "[frackground] %s; matte=%dx%d", status_.c_str(), matte_u8_width_,

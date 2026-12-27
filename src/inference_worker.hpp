@@ -10,6 +10,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,6 +37,10 @@ public:
     bool latest_matte_u8(int &width, int &height, std::vector<uint8_t> &alpha) const;
     bool latest_matte_bytes(int &width, int &height, std::vector<uint8_t> &bytes, bool &is_rgba) const;
     uint64_t latest_matte_sequence() const;
+    uint64_t completed_submit_id() const;
+    uint64_t matte_sequence_for_submit(uint64_t target_submit_id) const;
+    bool matte_for_submit(uint64_t target_submit_id, uint64_t &out_sequence, int &width, int &height,
+                          std::vector<uint8_t> &bytes, bool &is_rgba) const;
 
     [[nodiscard]] std::string status() const;
     [[nodiscard]] bool model_loaded() const;
@@ -74,8 +79,19 @@ private:
     uint64_t next_submit_id_ = 0;
     uint64_t pending_submit_id_ = 0;
     uint64_t completed_submit_id_ = 0;
+    struct MatteHistoryEntry {
+        uint64_t submit_id = 0;
+        uint64_t sequence = 0;
+        int width = 0;
+        int height = 0;
+        bool is_rgba = false;
+        std::vector<uint8_t> bytes;
+    };
+    static constexpr size_t kMaxMatteHistory = 4;
+
     MatteFrameResult latest_matte_;
     std::vector<uint8_t> latest_matte_u8_;
+    std::deque<MatteHistoryEntry> matte_history_;
     int matte_u8_width_ = 0;
     int matte_u8_height_ = 0;
     bool matte_is_rgba_ = false;

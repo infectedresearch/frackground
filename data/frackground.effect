@@ -519,29 +519,26 @@ float4 PSDraw(VertOut v) : TARGET
             matte_alpha = min(matte_alpha, lerp(matte_alpha, softened, edge_softness));
         }
 
-        // Fast 1-tap wall-plate lookup + early-out (~90% of foreground pixels skip the edge solver!)
+        // Fast 1-tap wall-plate lookup + early-out: ONLY run edge/hair solver on semi-transparent
+        // silhouette pixels (matte_alpha < 0.965), keeping solid skin, glasses, and collars 100% untouched!
         float3 B = color.rgb;
         float b_conf = 0.0;
         float same_chroma_as_wall = 0.0;
         float dist_bg = 1.0;
-        bool run_edge_solver = false;
+        bool run_edge_solver = (matte_alpha > 0.004 && matte_alpha < 0.965);
 
-        if (matte_alpha > 0.004) {
-            if (use_bg_plate > 0.5) {
-                float4 p0 = bg_plate.Sample(linear_clamp, v.uv);
-                b_conf = smoothstep(0.10, 0.35, p0.a);
-                if (b_conf > 0.01) {
-                    B = p0.rgb;
-                    float cam_l = rgb_luma(color.rgb);
-                    float bg_l = rgb_luma(B);
-                    float3 cam_chroma = color.rgb - float3(cam_l, cam_l, cam_l);
-                    float3 bg_chroma = B - float3(bg_l, bg_l, bg_l);
-                    same_chroma_as_wall = 1.0 - smoothstep(0.032, 0.072, length(cam_chroma - bg_chroma));
-                    dist_bg = length(color.rgb - B);
-                }
+        if (run_edge_solver && use_bg_plate > 0.5) {
+            float4 p0 = bg_plate.Sample(linear_clamp, v.uv);
+            b_conf = smoothstep(0.10, 0.35, p0.a);
+            if (b_conf > 0.01) {
+                B = p0.rgb;
+                float cam_l = rgb_luma(color.rgb);
+                float bg_l = rgb_luma(B);
+                float3 cam_chroma = color.rgb - float3(cam_l, cam_l, cam_l);
+                float3 bg_chroma = B - float3(bg_l, bg_l, bg_l);
+                same_chroma_as_wall = 1.0 - smoothstep(0.032, 0.072, length(cam_chroma - bg_chroma));
+                dist_bg = length(color.rgb - B);
             }
-            if (matte_alpha < 0.985 || (b_conf > 0.01 && same_chroma_as_wall > 0.05 && dist_bg < 0.45))
-                run_edge_solver = true;
         }
 
         // Fast 12-tap Native-1080p Closed-Form Hair & Fringe Physics Solver:
@@ -600,11 +597,8 @@ float4 PSDraw(VertOut v) : TARGET
                 float a_phys = saturate(dot(cam_rgb - B, dFB) / max(len2, 0.0001));
                 float resid = length((cam_rgb - B) - a_phys * dFB);
 
-                float wall_trapped = same_chroma_as_wall *
-                                     smoothstep(0.08, 0.22, cam_l - rgb_luma(interior)) *
-                                     (1.0 - smoothstep(0.22, 0.48, dist_bg));
-                float semi_trans = 1.0 - smoothstep(0.74, 0.94, matte_alpha);
-                float candidate = max(semi_trans, wall_trapped) * near_edge * smoothstep(0.008, 0.06, matte_alpha);
+                float semi_trans = 1.0 - smoothstep(0.68, 0.96, matte_alpha);
+                float candidate = semi_trans * near_edge * smoothstep(0.008, 0.06, matte_alpha);
 
                 float contrast_ok = smoothstep(0.08, 0.24, len2);
                 float line_ok = 1.0 - smoothstep(0.06, 0.16, resid);

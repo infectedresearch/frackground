@@ -250,7 +250,7 @@ bool DepthWorker::ready_for_frame() const
     if (!running_ || !loaded_ || !enabled_)
         return false;
     const auto now = std::chrono::steady_clock::now();
-    return (now - last_submit_time_) >= std::chrono::milliseconds(48);
+    return (now - last_submit_time_) >= std::chrono::milliseconds(32);
 }
 
 void DepthWorker::acquire_buffers(std::vector<uint8_t> &rgb_u8, std::vector<uint8_t> &matte_u8)
@@ -418,18 +418,21 @@ void DepthWorker::run()
             continue;
         const auto t1 = std::chrono::steady_clock::now();
 
-        // Resample matte to depth grid so depth normalization & smoothing stay strictly inside foreground.
+        // Resample matte (R8 or RGBA) to depth grid so normalization & smoothing stay strictly inside foreground.
         alpha_d.resize(n);
         weight_d.resize(n);
-        const bool has_matte = !matte.empty() && mw > 0 && mh > 0 &&
-                               matte.size() == static_cast<size_t>(mw) * static_cast<size_t>(mh);
-        if (has_matte) {
+        const size_t matte_pixels = static_cast<size_t>(std::max(mw, 0)) * static_cast<size_t>(std::max(mh, 0));
+        const bool matte_r8 = !matte.empty() && matte_pixels > 0 && matte.size() == matte_pixels;
+        const bool matte_rgba = !matte.empty() && matte_pixels > 0 && matte.size() == matte_pixels * 4u;
+        if (matte_r8 || matte_rgba) {
+            const size_t stride = matte_rgba ? 4u : 1u;
+            const size_t a_off = matte_rgba ? 3u : 0u;
             for (int y = 0; y < h; ++y) {
                 const int my = std::min((y * mh) / h, mh - 1);
-                const uint8_t *mrow = matte.data() + static_cast<size_t>(my) * static_cast<size_t>(mw);
+                const uint8_t *mrow = matte.data() + static_cast<size_t>(my) * static_cast<size_t>(mw) * stride;
                 for (int x = 0; x < w; ++x) {
                     const int mx = std::min((x * mw) / w, mw - 1);
-                    const float a = static_cast<float>(mrow[mx]) * inv255;
+                    const float a = static_cast<float>(mrow[static_cast<size_t>(mx) * stride + a_off]) * inv255;
                     const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
                     alpha_d[idx] = a;
                     weight_d[idx] = a > 0.35f ? 1.0f : 0.0f;
@@ -509,11 +512,11 @@ void DepthWorker::run()
             for (size_t i = 0; i < n; ++i)
                 depth_ema[i] = std::clamp((depth_raw[i] - d_lo) * inv_range, 0.0f, 1.15f);
         } else {
-            // Motion-adaptive temporal smoothing: rock-steady when still, instant on motion.
+            // Fast motion-adaptive temporal smoothing: steady when still, snaps instantly on head turns!
             for (size_t i = 0; i < n; ++i) {
                 const float cur = std::clamp((depth_raw[i] - d_lo) * inv_range, 0.0f, 1.15f);
                 const float diff = std::abs(cur - depth_ema[i]);
-                const float keep = diff > 0.06f ? 0.15f : 0.65f;
+                const float keep = diff > 0.03f ? 0.05f : 0.45f;
                 depth_ema[i] = depth_ema[i] * keep + cur * (1.0f - keep);
             }
         }
@@ -622,7 +625,7 @@ void DepthWorker::run()
                     sh_initialized = true;
                 } else {
                     for (int i = 0; i < 4; ++i)
-                        sh_ema[i] = sh_ema[i] * 0.92f + cur_sh[i] * 0.08f;
+                        sh_ema[i] = sh_ema[i] * 0.75f + cur_sh[i] * 0.25f;
                 }
             }
         }

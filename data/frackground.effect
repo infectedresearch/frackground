@@ -6,6 +6,7 @@ uniform texture2d bg_smooth;
 uniform texture2d normal_ao;
 uniform float test_matte_strength;
 uniform float use_model_matte;
+uniform float matte_is_rgba;
 uniform float use_bg_relight;
 uniform float use_3d_normals;
 uniform float edge_softness;
@@ -44,6 +45,12 @@ VertOut VSDefault(VertData v)
 float rgb_luma(float3 c)
 {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float sample_matte_alpha(float2 uv)
+{
+    float4 m = matte.Sample(linear_clamp, uv);
+    return matte_is_rgba > 0.5 ? m.a : m.r;
 }
 
 float3 srgb_to_lin(float3 c)
@@ -107,32 +114,32 @@ float trace_3d_shadow(float2 uv, float depth_here, float2 light_xy)
     // 6-step ray march toward the dominant light in screen-space 3D depth
     float2 p = uv + step_uv;
     float d1 = normal_ao.Sample(linear_clamp, p).b;
-    float m1 = matte.Sample(linear_clamp, p).r;
+    float m1 = sample_matte_alpha(p);
     occ = max(occ, saturate((d1 - depth_here - bias) * 7.5) * m1 * 1.00);
 
     p += step_uv;
     float d2 = normal_ao.Sample(linear_clamp, p).b;
-    float m2 = matte.Sample(linear_clamp, p).r;
+    float m2 = sample_matte_alpha(p);
     occ = max(occ, saturate((d2 - depth_here - bias * 1.3) * 7.0) * m2 * 0.90);
 
     p += step_uv;
     float d3 = normal_ao.Sample(linear_clamp, p).b;
-    float m3 = matte.Sample(linear_clamp, p).r;
+    float m3 = sample_matte_alpha(p);
     occ = max(occ, saturate((d3 - depth_here - bias * 1.6) * 6.5) * m3 * 0.78);
 
     p += step_uv;
     float d4 = normal_ao.Sample(linear_clamp, p).b;
-    float m4 = matte.Sample(linear_clamp, p).r;
+    float m4 = sample_matte_alpha(p);
     occ = max(occ, saturate((d4 - depth_here - bias * 2.0) * 6.0) * m4 * 0.65);
 
     p += step_uv;
     float d5 = normal_ao.Sample(linear_clamp, p).b;
-    float m5 = matte.Sample(linear_clamp, p).r;
+    float m5 = sample_matte_alpha(p);
     occ = max(occ, saturate((d5 - depth_here - bias * 2.4) * 5.5) * m5 * 0.50);
 
     p += step_uv;
     float d6 = normal_ao.Sample(linear_clamp, p).b;
-    float m6 = matte.Sample(linear_clamp, p).r;
+    float m6 = sample_matte_alpha(p);
     occ = max(occ, saturate((d6 - depth_here - bias * 2.8) * 5.0) * m6 * 0.35);
 
     return 1.0 - occ * 0.68;
@@ -304,14 +311,14 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
     float2 d_in = matte_texel * 6.0;
     float2 d_out = matte_texel * 12.0;
     float inner_alpha =
-        (matte.Sample(linear_clamp, uv + float2( d_in.x,  d_in.y)).r +
-         matte.Sample(linear_clamp, uv + float2(-d_in.x,  d_in.y)).r +
-         matte.Sample(linear_clamp, uv + float2( d_in.x, -d_in.y)).r +
-         matte.Sample(linear_clamp, uv + float2(-d_in.x, -d_in.y)).r +
-         (matte.Sample(linear_clamp, uv + float2( d_out.x,  0.0)).r +
-          matte.Sample(linear_clamp, uv + float2(-d_out.x,  0.0)).r +
-          matte.Sample(linear_clamp, uv + float2( 0.0,  d_out.y)).r +
-          matte.Sample(linear_clamp, uv + float2( 0.0, -d_out.y)).r) * 0.5) * 0.16667;
+        (sample_matte_alpha(uv + float2( d_in.x,  d_in.y)) +
+         sample_matte_alpha(uv + float2(-d_in.x,  d_in.y)) +
+         sample_matte_alpha(uv + float2( d_in.x, -d_in.y)) +
+         sample_matte_alpha(uv + float2(-d_in.x, -d_in.y)) +
+         (sample_matte_alpha(uv + float2( d_out.x,  0.0)) +
+          sample_matte_alpha(uv + float2(-d_out.x,  0.0)) +
+          sample_matte_alpha(uv + float2( 0.0,  d_out.y)) +
+          sample_matte_alpha(uv + float2( 0.0, -d_out.y))) * 0.5) * 0.16667;
 
     float edge_band = saturate((matte_alpha - inner_alpha) * 2.2);
     float hair_translucency = (1.0 - smoothstep(0.35, 0.92, matte_alpha)) * matte_alpha;
@@ -409,19 +416,19 @@ float compute_cast_wall_shadow(float2 uv)
     float2 r2 = float2(0.023, 0.040);
     float2 r2d = r2 * 0.707;
 
-    float sh = matte.Sample(linear_clamp, sh_uv).r * 0.16;
-    sh += (matte.Sample(linear_clamp, sh_uv + float2( r1.x,  0.0)).r +
-           matte.Sample(linear_clamp, sh_uv + float2(-r1.x,  0.0)).r +
-           matte.Sample(linear_clamp, sh_uv + float2( 0.0,  r1.y)).r +
-           matte.Sample(linear_clamp, sh_uv + float2( 0.0, -r1.y)).r) * 0.10;
-    sh += (matte.Sample(linear_clamp, sh_uv + float2( r2.x,  0.0)).r +
-           matte.Sample(linear_clamp, sh_uv + float2(-r2.x,  0.0)).r +
-           matte.Sample(linear_clamp, sh_uv + float2( 0.0,  r2.y)).r +
-           matte.Sample(linear_clamp, sh_uv + float2( 0.0, -r2.y)).r +
-           matte.Sample(linear_clamp, sh_uv + float2( r2d.x,  r2d.y)).r +
-           matte.Sample(linear_clamp, sh_uv + float2(-r2d.x,  r2d.y)).r +
-           matte.Sample(linear_clamp, sh_uv + float2( r2d.x, -r2d.y)).r +
-           matte.Sample(linear_clamp, sh_uv + float2(-r2d.x, -r2d.y)).r) * 0.055;
+    float sh = sample_matte_alpha(sh_uv) * 0.16;
+    sh += (sample_matte_alpha(sh_uv + float2( r1.x,  0.0)) +
+           sample_matte_alpha(sh_uv + float2(-r1.x,  0.0)) +
+           sample_matte_alpha(sh_uv + float2( 0.0,  r1.y)) +
+           sample_matte_alpha(sh_uv + float2( 0.0, -r1.y))) * 0.10;
+    sh += (sample_matte_alpha(sh_uv + float2( r2.x,  0.0)) +
+           sample_matte_alpha(sh_uv + float2(-r2.x,  0.0)) +
+           sample_matte_alpha(sh_uv + float2( 0.0,  r2.y)) +
+           sample_matte_alpha(sh_uv + float2( 0.0, -r2.y)) +
+           sample_matte_alpha(sh_uv + float2( r2d.x,  r2d.y)) +
+           sample_matte_alpha(sh_uv + float2(-r2d.x,  r2d.y)) +
+           sample_matte_alpha(sh_uv + float2( r2d.x, -r2d.y)) +
+           sample_matte_alpha(sh_uv + float2(-r2d.x, -r2d.y))) * 0.055;
 
     return sh * surf_mask * light_contrast * min(scene_match * 0.88, 0.52);
 }
@@ -434,65 +441,77 @@ float4 PSDraw(VertOut v) : TARGET
         return color;
 
     if (use_model_matte > 0.5) {
-        float matte_alpha = matte.Sample(linear_clamp, v.uv).r;
+        float4 matte_sample = matte.Sample(linear_clamp, v.uv);
+        float matte_alpha = matte_is_rgba > 0.5 ? matte_sample.a : matte_sample.r;
         if (debug_view > 0.5)
             return float4(matte_alpha, matte_alpha, matte_alpha, 1.0);
 
         if (edge_softness > 0.001) {
             float softened = matte_alpha;
-            softened += matte.Sample(linear_clamp, v.uv + float2(matte_texel.x, 0.0)).r;
-            softened += matte.Sample(linear_clamp, v.uv - float2(matte_texel.x, 0.0)).r;
-            softened += matte.Sample(linear_clamp, v.uv + float2(0.0, matte_texel.y)).r;
-            softened += matte.Sample(linear_clamp, v.uv - float2(0.0, matte_texel.y)).r;
+            softened += sample_matte_alpha(v.uv + float2(matte_texel.x, 0.0));
+            softened += sample_matte_alpha(v.uv - float2(matte_texel.x, 0.0));
+            softened += sample_matte_alpha(v.uv + float2(0.0, matte_texel.y));
+            softened += sample_matte_alpha(v.uv - float2(0.0, matte_texel.y));
             softened *= 0.2;
             matte_alpha = lerp(matte_alpha, softened, edge_softness);
         }
 
-        // 4-ring anti-spill solid-interior foreground color decontamination on the GPU:
-        // reaches up to ~48px diagonally into opaque interior hair/clothing so even
-        // wide wispy flyaway tufts shed bright white-wall bleed cleanly with zero cliff,
-        // while keeping every hair strand's alpha 100% intact.
-        if (matte_alpha > 0.004 && matte_alpha < 0.992) {
+        // Step 1: Use RVM's neural-decontaminated foreground color (fgr) on all fringe/hair/glasses
+        // pixels so bright white studio walls are stripped neurally while crisp 1080p camera video
+        // is preserved on every solid interior pixel.
+        if (matte_is_rgba > 0.5 && matte_alpha > 0.004 && matte_alpha < 0.995) {
+            float solid_w = smoothstep(0.94, 0.995, matte_alpha);
+            color.rgb = lerp(matte_sample.rgb, color.rgb, solid_w);
+        }
+
+        // Step 2: 4-ring anti-spill safety net on top of neural fgr to wipe out any residual
+        // bright white-wall cotton-candy fog patches around wispy hair tufts.
+        if (matte_alpha > 0.004 && matte_alpha < 0.990) {
             float2 r1 = matte_texel * 3.0;
             float2 r2 = matte_texel * 7.5;
             float2 r3 = matte_texel * 16.0;
-            float2 r4 = matte_texel * 23.0;
+            float2 r4 = matte_texel * 24.0;
 
             float3 acc_rgb = float3(0.0, 0.0, 0.0);
             float acc_w = 0.0;
             float2 uv_n;
-            float an, wa, wa2, ln, wn;
+            float4 mn;
+            float an, wa, ln, wn;
             float3 cn;
 
-            uv_n = v.uv + float2( r1.x,  0.0); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2(-r1.x,  0.0); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2( 0.0,  r1.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2( 0.0, -r1.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( r1.x,  0.0); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2(-r1.x,  0.0); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( 0.0,  r1.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( 0.0, -r1.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
 
-            uv_n = v.uv + float2( r2.x,  r2.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2(-r2.x,  r2.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2( r2.x, -r2.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2(-r2.x, -r2.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( r2.x,  r2.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2(-r2.x,  r2.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( r2.x, -r2.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2(-r2.x, -r2.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
 
-            uv_n = v.uv + float2( r3.x,  0.0); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2(-r3.x,  0.0); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2( 0.0,  r3.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2( 0.0, -r3.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( r3.x,  0.0); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2(-r3.x,  0.0); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( 0.0,  r3.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( 0.0, -r3.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
 
-            uv_n = v.uv + float2( r4.x,  r4.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2(-r4.x,  r4.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2( r4.x, -r4.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
-            uv_n = v.uv + float2(-r4.x, -r4.y); an = matte.Sample(linear_clamp, uv_n).r; cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( r4.x,  r4.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2(-r4.x,  r4.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2( r4.x, -r4.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
+            uv_n = v.uv + float2(-r4.x, -r4.y); mn = matte.Sample(linear_clamp, uv_n); an = matte_is_rgba > 0.5 ? mn.a : mn.r; cn = matte_is_rgba > 0.5 ? mn.rgb : image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.55) / 0.45); ln = rgb_luma(cn); wn = (wa * wa * wa) / (0.04 + ln * ln * 12.0); acc_rgb += cn * wn; acc_w += wn;
 
             if (acc_w > 0.0001) {
                 float3 interior = acc_rgb / acc_w;
-                float conf = smoothstep(0.0, 0.04, acc_w);
-                float bright_spill = saturate((rgb_luma(color.rgb) - rgb_luma(interior) - 0.02) * 7.0);
-                float blend_strong = smoothstep(0.86, 0.992, matte_alpha);
-                float blend_gentle = smoothstep(0.30, 0.92, matte_alpha);
-                float edge_blend = lerp(blend_gentle, blend_strong, bright_spill);
-                float pull = (1.0 - edge_blend) * conf;
+                float l_cur = rgb_luma(color.rgb);
+                float l_int = rgb_luma(interior);
+                float conf = smoothstep(0.0, 0.05, acc_w);
+                float bright_spill = saturate((l_cur - l_int - 0.04) * 5.0);
+                float pull = (1.0 - smoothstep(0.88, 0.99, matte_alpha)) * bright_spill * conf;
                 color.rgb = lerp(color.rgb, interior, pull);
+
+                // Gently dissolve residual bright white-wall cotton-candy fog between wispy strands
+                float fog_excess = saturate((l_cur - l_int - 0.16) * 4.0) *
+                                   (1.0 - smoothstep(0.60, 0.94, matte_alpha)) * conf;
+                matte_alpha *= (1.0 - fog_excess * 0.65);
             }
         }
 

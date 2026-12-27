@@ -498,6 +498,7 @@ void InferenceWorker::run()
             result.height = 0;
             result.alpha.clear();
             result.alpha_u8.clear();
+            result.is_rgba = false;
             std::string error;
             const auto start = std::chrono::steady_clock::now();
             bool ok = false;
@@ -544,7 +545,7 @@ void InferenceWorker::run()
                 if (ok) {
                     if (!result.alpha_u8.empty()) {
                         latest_matte_u8_.swap(result.alpha_u8);
-                        matte_is_rgba_ = false;
+                        matte_is_rgba_ = result.is_rgba;
                     } else {
                         alpha_to_u8(result.alpha, latest_matte_u8_);
                         matte_is_rgba_ = false;

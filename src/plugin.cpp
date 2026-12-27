@@ -1019,7 +1019,7 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
             convert_frame_to_rgb_u8(frame, DepthWorker::kDepthWidth, DepthWorker::kDepthHeight, rgb_small);
             int mw = 0, mh = 0;
             bool is_rgba = false;
-            if (filter->inference_worker->latest_matte_bytes(mw, mh, matte_copy, is_rgba) && !is_rgba) {
+            if (filter->inference_worker->latest_matte_bytes(mw, mh, matte_copy, is_rgba)) {
                 filter->depth_worker->submit_rgb_u8(std::move(rgb_small), DepthWorker::kDepthWidth,
                                                     DepthWorker::kDepthHeight, std::move(matte_copy), mw, mh);
             } else {
@@ -1565,6 +1565,10 @@ static void filter_render(void *data, gs_effect_t *)
     gs_eparam_t *use_model_matte = gs_effect_get_param_by_name(filter->effect, "use_model_matte");
     if (use_model_matte)
         gs_effect_set_float(use_model_matte, filter->matte_texture ? 1.0f : 0.0f);
+
+    gs_eparam_t *matte_is_rgba = gs_effect_get_param_by_name(filter->effect, "matte_is_rgba");
+    if (matte_is_rgba)
+        gs_effect_set_float(matte_is_rgba, filter->matte_is_rgba ? 1.0f : 0.0f);
 
     gs_eparam_t *use_bg_relight = gs_effect_get_param_by_name(filter->effect, "use_bg_relight");
     if (use_bg_relight)

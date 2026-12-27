@@ -307,7 +307,7 @@ bool OnnxBackend::Impl::run_rvm_bound(const uint16_t *src_fp16, size_t count, in
         }
 
         binding->BindInput("downsample_ratio", ratio_value);
-        binding->BindOutput("fgr", cuda_info);
+        binding->BindOutput("fgr", cpu_out_info);
         binding->BindOutput("pha", cpu_out_info);
         binding->BindOutput("r1o", cuda_info);
         binding->BindOutput("r2o", cuda_info);
@@ -318,10 +318,13 @@ bool OnnxBackend::Impl::run_rvm_bound(const uint16_t *src_fp16, size_t count, in
 
         std::vector<std::string> names = binding->GetOutputNames();
         std::vector<Ort::Value> outputs = binding->GetOutputValues();
+        int fgr_index = -1;
         int pha_index = -1;
         std::array<int, 4> rec_indices{-1, -1, -1, -1};
         for (size_t i = 0; i < names.size(); ++i) {
-            if (names[i] == "pha")
+            if (names[i] == "fgr")
+                fgr_index = static_cast<int>(i);
+            else if (names[i] == "pha")
                 pha_index = static_cast<int>(i);
             else if (names[i] == "r1o")
                 rec_indices[0] = static_cast<int>(i);
@@ -351,9 +354,18 @@ bool OnnxBackend::Impl::run_rvm_bound(const uint16_t *src_fp16, size_t count, in
         result.width = static_cast<int>(alpha_shape[3]);
         result.height = static_cast<int>(alpha_shape[2]);
         const size_t alpha_values = static_cast<size_t>(result.width) * static_cast<size_t>(result.height);
-        result.alpha_u8.resize(alpha_values);
-        pack_pha_f16_to_u8(outputs[static_cast<size_t>(pha_index)].GetTensorData<uint16_t>(), result.width,
-                           result.height, result.alpha_u8.data());
+        if (fgr_index >= 0) {
+            result.alpha_u8.resize(alpha_values * 4);
+            result.is_rgba = true;
+            pack_rvm_f16_to_rgba8(outputs[static_cast<size_t>(fgr_index)].GetTensorData<uint16_t>(),
+                                  outputs[static_cast<size_t>(pha_index)].GetTensorData<uint16_t>(), result.width,
+                                  result.height, result.alpha_u8.data());
+        } else {
+            result.alpha_u8.resize(alpha_values);
+            result.is_rgba = false;
+            pack_pha_f16_to_u8(outputs[static_cast<size_t>(pha_index)].GetTensorData<uint16_t>(), result.width,
+                               result.height, result.alpha_u8.data());
+        }
 
         bound_outputs = std::move(outputs);
         bound_pha_index = pha_index;

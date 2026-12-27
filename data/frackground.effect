@@ -363,7 +363,9 @@ float4 PSSmoothBg(VertOut v) : TARGET
 }
 
 // Passively learns unobstructed studio background pixels (RGB = wall color, A = confidence)
-// whenever a pixel is strictly >= 16px outside the foreground matte. Zero extra neural nets!
+// whenever a pixel is strictly >= 16px outside the foreground matte, and gently diffuses
+// observed wall color inward behind covered pixels so PSDraw only needs 1 single texture tap!
+// Confidence convention: A in [0.50, 1.00] = directly observed wall; A in (0.05, 0.48] = diffused.
 float4 PSUpdatePlate(VertOut v) : TARGET
 {
     float3 cam = image.Sample(linear_clamp, v.uv).rgb;
@@ -388,12 +390,35 @@ float4 PSUpdatePlate(VertOut v) : TARGET
     max_fg = max(max_fg, sample_matte_alpha(v.uv + float2(-rd.x, -rd.y)));
 
     if (max_fg < 0.015) {
-        if (prev.a < 0.05)
-            return float4(cam, 0.35);
-        return float4(lerp(prev.rgb, cam, 0.12), min(prev.a + 0.16, 1.0));
+        if (prev.a < 0.50)
+            return float4(cam, 0.75);
+        return float4(lerp(prev.rgb, cam, 0.12), min(prev.a + 0.12, 1.0));
     }
 
-    return float4(prev.rgb, max(prev.a - 0.0005, 0.0));
+    // Directly observed wall pixel behind the person: hold rock-steady (very slow decay).
+    if (prev.a >= 0.50)
+        return float4(prev.rgb, max(prev.a - 0.0004, 0.50));
+
+    // Never directly observed yet: diffuse nearest observed wall inward (4-tap pull, 12px/step).
+    if (plate_has_prev > 0.5) {
+        float2 step_uv = float2(4.0 / 640.0, 4.0 / 360.0);
+        float4 n0 = bg_plate.Sample(linear_clamp, v.uv + float2( step_uv.x,  0.0));
+        float4 n1 = bg_plate.Sample(linear_clamp, v.uv + float2(-step_uv.x,  0.0));
+        float4 n2 = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0,  step_uv.y));
+        float4 n3 = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0, -step_uv.y));
+        float w0 = n0.a > 0.05 ? (n0.a * n0.a) : 0.0;
+        float w1 = n1.a > 0.05 ? (n1.a * n1.a) : 0.0;
+        float w2 = n2.a > 0.05 ? (n2.a * n2.a) : 0.0;
+        float w3 = n3.a > 0.05 ? (n3.a * n3.a) : 0.0;
+        float wsum = w0 + w1 + w2 + w3;
+        if (wsum > 0.0001) {
+            float3 avg_rgb = (n0.rgb * w0 + n1.rgb * w1 + n2.rgb * w2 + n3.rgb * w3) / wsum;
+            float max_a = max(max(n0.a, n1.a), max(n2.a, n3.a));
+            return float4(avg_rgb, min(max_a * 0.92, 0.48));
+        }
+    }
+
+    return prev;
 }
 
 // Casts a soft, physically-oriented shadow of the subject onto the background wall behind them,
@@ -494,92 +519,43 @@ float4 PSDraw(VertOut v) : TARGET
             matte_alpha = min(matte_alpha, lerp(matte_alpha, softened, edge_softness));
         }
 
-        // Fast 4-tap check to skip deep solid body/face pixels (~90% of foreground pixels).
+        // Fast 1-tap wall-plate lookup + early-out (~90% of foreground pixels skip the edge solver!)
+        float3 B = color.rgb;
+        float b_conf = 0.0;
+        float same_chroma_as_wall = 0.0;
+        float dist_bg = 1.0;
         bool run_edge_solver = false;
-        float min_a_edge = matte_alpha;
+
         if (matte_alpha > 0.004) {
-            if (matte_alpha < 0.992) {
-                run_edge_solver = true;
-            } else if (use_bg_plate > 0.5) {
-                float2 rf = matte_texel * 48.0;
-                min_a_edge = min(min_a_edge, sample_matte_alpha(v.uv + float2( rf.x,  0.0)));
-                min_a_edge = min(min_a_edge, sample_matte_alpha(v.uv + float2(-rf.x,  0.0)));
-                min_a_edge = min(min_a_edge, sample_matte_alpha(v.uv + float2( 0.0,  rf.y)));
-                min_a_edge = min(min_a_edge, sample_matte_alpha(v.uv + float2( 0.0, -rf.y)));
-                if (min_a_edge < 0.92)
-                    run_edge_solver = true;
-            }
-        }
-
-        // Native-1080p GPU Auto-Learned Wall Plate + Closed-Form Hair & Fringe Physics Solver (~0.15 ms):
-        // Uses the passively learned room wall B(x,y) to sharpen wispy dark hair at native 1080p,
-        // eliminate trapped white-wall cotton-candy fog, and analytically unmix edge foreground color,
-        // while chromaticity gating keeps warm skin, ears, eyebrows, and glasses 100% untouched.
-        if (run_edge_solver) {
-            float3 B = color.rgb;
-            float b_conf = 0.0;
-
             if (use_bg_plate > 0.5) {
                 float4 p0 = bg_plate.Sample(linear_clamp, v.uv);
-                float3 b_rgb_acc = p0.rgb * (p0.a * 16.0);
-                float b_w_acc = p0.a * 16.0;
-                float b_hit = p0.a;
-
-                float2 b1 = matte_texel * 13.3;
-                float2 b2 = matte_texel * 29.3;
-                float2 b2d = matte_texel * 21.3;
-                float2 b3 = matte_texel * 53.3;
-                float2 b3d = matte_texel * 40.0;
-                float2 b4 = matte_texel * 77.3;
-
-                float4 pt;
-                float pv;
-
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( b1.x,  0.0)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 1.00); b_w_acc += pv * 1.00; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2(-b1.x,  0.0)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 1.00); b_w_acc += pv * 1.00; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0,  b1.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 1.00); b_w_acc += pv * 1.00; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0, -b1.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 1.00); b_w_acc += pv * 1.00; b_hit = max(b_hit, pv);
-
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( b2.x,  0.0)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.22); b_w_acc += pv * 0.22; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2(-b2.x,  0.0)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.22); b_w_acc += pv * 0.22; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0,  b2.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.22); b_w_acc += pv * 0.22; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0, -b2.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.22); b_w_acc += pv * 0.22; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( b2d.x,  b2d.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.22); b_w_acc += pv * 0.22; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2(-b2d.x,  b2d.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.22); b_w_acc += pv * 0.22; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( b2d.x, -b2d.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.22); b_w_acc += pv * 0.22; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2(-b2d.x, -b2d.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.22); b_w_acc += pv * 0.22; b_hit = max(b_hit, pv);
-
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( b3.x,  0.0)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.06); b_w_acc += pv * 0.06; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2(-b3.x,  0.0)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.06); b_w_acc += pv * 0.06; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0,  b3.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.06); b_w_acc += pv * 0.06; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0, -b3.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.06); b_w_acc += pv * 0.06; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( b3d.x,  b3d.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.06); b_w_acc += pv * 0.06; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2(-b3d.x,  b3d.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.06); b_w_acc += pv * 0.06; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( b3d.x, -b3d.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.06); b_w_acc += pv * 0.06; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2(-b3d.x, -b3d.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.06); b_w_acc += pv * 0.06; b_hit = max(b_hit, pv);
-
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( b4.x,  0.0)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.02); b_w_acc += pv * 0.02; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2(-b4.x,  0.0)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.02); b_w_acc += pv * 0.02; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0,  b4.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.02); b_w_acc += pv * 0.02; b_hit = max(b_hit, pv);
-                pt = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0, -b4.y)); pv = smoothstep(0.4, 0.95, pt.a); b_rgb_acc += pt.rgb * (pv * 0.02); b_w_acc += pv * 0.02; b_hit = max(b_hit, pv);
-
-                if (b_w_acc > 0.00001) {
-                    B = b_rgb_acc / b_w_acc;
-                    b_conf = smoothstep(0.25, 0.85, b_hit);
+                b_conf = smoothstep(0.10, 0.35, p0.a);
+                if (b_conf > 0.01) {
+                    B = p0.rgb;
+                    float cam_l = rgb_luma(color.rgb);
+                    float bg_l = rgb_luma(B);
+                    float3 cam_chroma = color.rgb - float3(cam_l, cam_l, cam_l);
+                    float3 bg_chroma = B - float3(bg_l, bg_l, bg_l);
+                    same_chroma_as_wall = 1.0 - smoothstep(0.032, 0.072, length(cam_chroma - bg_chroma));
+                    dist_bg = length(color.rgb - B);
                 }
             }
+            if (matte_alpha < 0.985 || (b_conf > 0.01 && same_chroma_as_wall > 0.05 && dist_bg < 0.45))
+                run_edge_solver = true;
+        }
 
-            float2 r1 = matte_texel * 3.0;
-            float2 r2 = matte_texel * 7.5;
-            float2 r3 = matte_texel * 16.0;
-            float2 r4 = matte_texel * 23.0;
-            float2 r5 = matte_texel * 37.3;
-            float2 r6 = matte_texel * 48.0;
+        // Fast 12-tap Native-1080p Closed-Form Hair & Fringe Physics Solver:
+        // Runs ONLY on semi-transparent fringes and bright wall-chroma pixels trapped in hair!
+        if (run_edge_solver) {
+            float2 r1 = matte_texel * 4.0;
+            float2 r2 = matte_texel * 12.0;
+            float2 r3 = matte_texel * 29.3;
 
             float3 acc_rgb = float3(0.0, 0.0, 0.0);
             float acc_w = 0.0;
             float3 acc_rgb_clean = float3(0.0, 0.0, 0.0);
             float acc_w_clean = 0.0;
+            float min_a_edge = matte_alpha;
             float2 uv_n;
             float an, wa, wa2, ln, wn, nw, wnc;
             float3 cn;
@@ -598,23 +574,6 @@ float4 PSDraw(VertOut v) : TARGET
             uv_n = v.uv + float2(-r3.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
             uv_n = v.uv + float2( 0.0,  r3.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
             uv_n = v.uv + float2( 0.0, -r3.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-
-            uv_n = v.uv + float2( r4.x,  r4.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2(-r4.x,  r4.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2( r4.x, -r4.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2(-r4.x, -r4.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-
-            if (b_conf > 0.01) {
-                uv_n = v.uv + float2( r5.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.85) * 6.0); ln = rgb_luma(cn); nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = (wa * wa * 0.4) / (0.10 + ln * ln * 6.0) * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-                uv_n = v.uv + float2(-r5.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.85) * 6.0); ln = rgb_luma(cn); nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = (wa * wa * 0.4) / (0.10 + ln * ln * 6.0) * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-                uv_n = v.uv + float2( 0.0,  r5.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.85) * 6.0); ln = rgb_luma(cn); nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = (wa * wa * 0.4) / (0.10 + ln * ln * 6.0) * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-                uv_n = v.uv + float2( 0.0, -r5.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.85) * 6.0); ln = rgb_luma(cn); nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = (wa * wa * 0.4) / (0.10 + ln * ln * 6.0) * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-
-                uv_n = v.uv + float2( r6.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.85) * 6.0); ln = rgb_luma(cn); nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = (wa * wa * 0.4) / (0.10 + ln * ln * 6.0) * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-                uv_n = v.uv + float2(-r6.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.85) * 6.0); ln = rgb_luma(cn); nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = (wa * wa * 0.4) / (0.10 + ln * ln * 6.0) * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-                uv_n = v.uv + float2( 0.0,  r6.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.85) * 6.0); ln = rgb_luma(cn); nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = (wa * wa * 0.4) / (0.10 + ln * ln * 6.0) * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-                uv_n = v.uv + float2( 0.0, -r6.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.85) * 6.0); ln = rgb_luma(cn); nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = (wa * wa * 0.4) / (0.10 + ln * ln * 6.0) * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            }
 
             float3 cam_rgb = color.rgb;
             float3 interior_base = acc_w > 0.0001 ? (acc_rgb / acc_w) : cam_rgb;
@@ -635,16 +594,11 @@ float4 PSDraw(VertOut v) : TARGET
 
                 float cam_l = rgb_luma(cam_rgb);
                 float bg_l = rgb_luma(B);
-                float3 cam_chroma = cam_rgb - float3(cam_l, cam_l, cam_l);
-                float3 bg_chroma = B - float3(bg_l, bg_l, bg_l);
-                float same_chroma_as_wall = 1.0 - smoothstep(0.032, 0.072, length(cam_chroma - bg_chroma));
-
                 float near_edge = 1.0 - smoothstep(0.10, 0.45, min_a_edge);
                 float3 dFB = interior - B;
                 float len2 = dot(dFB, dFB);
                 float a_phys = saturate(dot(cam_rgb - B, dFB) / max(len2, 0.0001));
                 float resid = length((cam_rgb - B) - a_phys * dFB);
-                float dist_bg = length(cam_rgb - B);
 
                 float wall_trapped = same_chroma_as_wall *
                                      smoothstep(0.08, 0.22, cam_l - rgb_luma(interior)) *

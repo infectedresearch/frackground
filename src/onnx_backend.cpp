@@ -409,7 +409,11 @@ bool OnnxBackend::load_model(const std::string &model_path, bool prefer_cuda)
             if (provider == "CUDA") {
                 preload_cudnn_symbols();
                 Ort::CUDAProviderOptions cuda_options;
-                cuda_options.Update({{"device_id", "0"}, {"cudnn_conv_algo_search", "HEURISTIC"}});
+                cuda_options.Update({
+                    {"device_id", "0"},
+                    {"cudnn_conv_algo_search", "HEURISTIC"},
+                    {"do_copy_in_default_stream", "0"},
+                });
                 options.AppendExecutionProvider_CUDA_V2(*cuda_options);
             } else if (provider == "MIGraphX") {
                 OrtMIGraphXProviderOptions migraphx_options = {};

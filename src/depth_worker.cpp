@@ -148,7 +148,11 @@ public:
             opts.SetIntraOpNumThreads(1);
             opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
             Ort::CUDAProviderOptions cuda_opts;
-            cuda_opts.Update({{"device_id", "0"}, {"cudnn_conv_algo_search", "HEURISTIC"}});
+            cuda_opts.Update({
+                {"device_id", "0"},
+                {"cudnn_conv_algo_search", "HEURISTIC"},
+                {"do_copy_in_default_stream", "0"},
+            });
             opts.AppendExecutionProvider_CUDA_V2(*cuda_opts);
 
             session = std::make_unique<Ort::Session>(env, path.c_str(), opts);

@@ -1554,14 +1554,14 @@ static gs_texture_t *update_bg_plate(FrackgroundFilter *filter, gs_texture_t *sr
     if (!src_tex || !filter->matte_texture || !filter->effect)
         return nullptr;
 
-    const bool do_update = !filter->bg_plate_valid || filter->bg_plate_warmup < 10 || (++filter->bg_plate_tick >= 4);
+    const bool do_update = !filter->bg_plate_valid || filter->bg_plate_warmup < 24 || (++filter->bg_plate_tick >= 4);
     if (!do_update) {
         return filter->bg_plate[filter->bg_plate_idx] ? gs_texrender_get_texture(filter->bg_plate[filter->bg_plate_idx])
                                                       : nullptr;
     }
 
     filter->bg_plate_tick = 0;
-    if (filter->bg_plate_warmup < 10)
+    if (filter->bg_plate_warmup < 24)
         ++filter->bg_plate_warmup;
 
     constexpr uint32_t kPlateW = 640;

@@ -379,8 +379,8 @@ inline uint8_t to_u8_clamped(float v)
 // locks solid foreground (> 0.90 -> 1) so hats/clothes never shimmer translucent.
 inline uint8_t clean_alpha_to_u8(float a)
 {
-    constexpr float kFloor = 0.07f;
-    constexpr float kCeil = 0.97f;
+    constexpr float kFloor = 0.06f;
+    constexpr float kCeil = 0.96f;
     constexpr float kInvRange = 1.0f / (kCeil - kFloor);
     if (a <= kFloor)
         return 0;

@@ -348,6 +348,80 @@ float4 PSSmoothBg(VertOut v) : TARGET
     return float4(lerp(prev, cur, bg_smooth_alpha), 1.0);
 }
 
+// Casts a soft, physically-oriented shadow of the subject onto the background wall behind them,
+// pointing away from the dominant bright light in bg_smooth, using OBS's alpha blend channel
+// (Porter-Duff foreground OVER cast shadow OVER live background).
+float compute_cast_wall_shadow(float2 uv)
+{
+    float2 p0 = float2(0.18, 0.22);
+    float2 p1 = float2(0.24, 0.42);
+    float2 p2 = float2(0.20, 0.76);
+    float2 p3 = float2(0.82, 0.22);
+    float2 p4 = float2(0.78, 0.46);
+    float2 p5 = float2(0.80, 0.76);
+    float2 p6 = float2(0.50, 0.14);
+    float2 p7 = float2(0.50, 0.85);
+
+    float l0 = rgb_luma(bg_smooth.Sample(linear_clamp, p0).rgb);
+    float l1 = rgb_luma(bg_smooth.Sample(linear_clamp, p1).rgb);
+    float l2 = rgb_luma(bg_smooth.Sample(linear_clamp, p2).rgb);
+    float l3 = rgb_luma(bg_smooth.Sample(linear_clamp, p3).rgb);
+    float l4 = rgb_luma(bg_smooth.Sample(linear_clamp, p4).rgb);
+    float l5 = rgb_luma(bg_smooth.Sample(linear_clamp, p5).rgb);
+    float l6 = rgb_luma(bg_smooth.Sample(linear_clamp, p6).rgb);
+    float l7 = rgb_luma(bg_smooth.Sample(linear_clamp, p7).rgb);
+
+    float avg_l = (l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7) * 0.125;
+    float dom_l = l0;
+    float2 dom_uv = p0;
+    if (l1 > dom_l) { dom_l = l1; dom_uv = p1; }
+    if (l2 > dom_l) { dom_l = l2; dom_uv = p2; }
+    if (l3 > dom_l) { dom_l = l3; dom_uv = p3; }
+    if (l4 > dom_l) { dom_l = l4; dom_uv = p4; }
+    if (l5 > dom_l) { dom_l = l5; dom_uv = p5; }
+    if (l6 > dom_l) { dom_l = l6; dom_uv = p6; }
+    if (l7 > dom_l) { dom_l = l7; dom_uv = p7; }
+
+    // Only cast a noticeable wall shadow when a directional light clearly dominates the room
+    float light_contrast = saturate((dom_l / max(avg_l, 0.04) - 1.35) / 2.2);
+    if (light_contrast <= 0.005)
+        return 0.0;
+
+    // Never cast a shadow onto a glowing lamp or bright outdoor sky/window!
+    float bg_l_here = rgb_luma(bg_smooth.Sample(linear_clamp, uv).rgb);
+    float2 delta = float2((dom_uv.x - uv.x) * 1.777, dom_uv.y - uv.y);
+    float d = length(delta);
+    float surf_mask = (1.0 - smoothstep(0.38, 0.65, bg_l_here)) * smoothstep(0.08, 0.22, d) *
+                      (1.0 - smoothstep(0.95, 1.55, d));
+    if (surf_mask <= 0.005)
+        return 0.0;
+
+    float2 dir = d > 0.0001 ? (delta / d) : float2(0.0, 0.0);
+    // Step toward the dominant light (~6.8% screen width away from light, slight downward drop)
+    float2 sh_uv = uv + float2(dir.x * 0.068, dir.y * 0.068 - 0.014);
+
+    // 2-ring silky area-light penumbra (13 taps in UV space)
+    float2 r1 = float2(0.011, 0.019);
+    float2 r2 = float2(0.023, 0.040);
+    float2 r2d = r2 * 0.707;
+
+    float sh = matte.Sample(linear_clamp, sh_uv).r * 0.16;
+    sh += (matte.Sample(linear_clamp, sh_uv + float2( r1.x,  0.0)).r +
+           matte.Sample(linear_clamp, sh_uv + float2(-r1.x,  0.0)).r +
+           matte.Sample(linear_clamp, sh_uv + float2( 0.0,  r1.y)).r +
+           matte.Sample(linear_clamp, sh_uv + float2( 0.0, -r1.y)).r) * 0.10;
+    sh += (matte.Sample(linear_clamp, sh_uv + float2( r2.x,  0.0)).r +
+           matte.Sample(linear_clamp, sh_uv + float2(-r2.x,  0.0)).r +
+           matte.Sample(linear_clamp, sh_uv + float2( 0.0,  r2.y)).r +
+           matte.Sample(linear_clamp, sh_uv + float2( 0.0, -r2.y)).r +
+           matte.Sample(linear_clamp, sh_uv + float2( r2d.x,  r2d.y)).r +
+           matte.Sample(linear_clamp, sh_uv + float2(-r2d.x,  r2d.y)).r +
+           matte.Sample(linear_clamp, sh_uv + float2( r2d.x, -r2d.y)).r +
+           matte.Sample(linear_clamp, sh_uv + float2(-r2d.x, -r2d.y)).r) * 0.055;
+
+    return sh * surf_mask * light_contrast * min(scene_match * 0.88, 0.52);
+}
+
 float4 PSDraw(VertOut v) : TARGET
 {
     float4 color = image.Sample(linear_clamp, v.uv);
@@ -421,7 +495,19 @@ float4 PSDraw(VertOut v) : TARGET
         if (use_bg_relight > 0.5 && scene_match > 0.001 && matte_alpha > 0.005)
             color.rgb = apply_scene_match_pbr(color.rgb, matte_alpha, v.uv);
 
-        color.a *= matte_alpha;
+        float final_alpha = color.a * matte_alpha;
+
+        // Cast live soft 3D shadow onto the background wall behind the subject (Porter-Duff fg OVER shadow)
+        if (use_bg_relight > 0.5 && scene_match > 0.001 && final_alpha < 0.995) {
+            float sh_a = compute_cast_wall_shadow(v.uv);
+            if (sh_a > 0.002) {
+                float out_a = final_alpha + sh_a * (1.0 - final_alpha);
+                color.rgb = out_a > 0.0001 ? (color.rgb * (final_alpha / out_a)) : float3(0.0, 0.0, 0.0);
+                final_alpha = out_a;
+            }
+        }
+
+        color.a = final_alpha;
     } else if (test_matte_strength > 0.001) {
         float2 centered = (v.uv - float2(0.5, 0.5)) / float2(0.34, 0.46);
         float distance_from_person = dot(centered, centered);

@@ -58,21 +58,21 @@ float3 lin_to_srgb(float3 c)
 
 float wrap_lambert_dir(float ndotl)
 {
-    float t = saturate((ndotl + 0.30) / 1.30);
+    float t = saturate((ndotl + 0.22) / 1.22);
     return t * t * (3.0 - 2.0 * t);
 }
 
 // Returns float4(diff_weight, rim_weight, dir_xy.x, dir_xy.y) for a 3D spatial room probe.
-// Uses inverse-square distance falloff and distance-independent spherical elevation so:
-//   - leaning close to a lamp lights the facing cheek strongly and drops the away cheek into shadow,
+// Uses strong inverse-square distance falloff and distance-independent spherical elevation so:
+//   - leaning close to a lamp lights the facing cheek strongly and drops the away cheek into deep shadow,
 //   - directly blocking a lamp shades the front of your face while backlighting the silhouette rim.
 float4 eval_spatial_weights(float2 uv, float3 N, float2 probe_uv, float weight_scale)
 {
     float2 delta_xy = float2((probe_uv.x - uv.x) * 1.777, probe_uv.y - uv.y);
     float d_xy = length(delta_xy);
-    float atten = (0.14 / (d_xy * d_xy * 1.8 + 0.09)) * weight_scale;
+    float atten = (0.10 / (d_xy * d_xy * 3.5 + 0.05)) * weight_scale;
     float is_side = smoothstep(0.05, 0.16, d_xy);
-    float side_z = lerp(-0.85, -0.06, is_side);
+    float side_z = lerp(-0.85, -0.05, is_side);
     float xy_scale = sqrt(max(1.0 - side_z * side_z, 0.0));
     float2 dir_xy = d_xy > 0.0001 ? (delta_xy / d_xy) : float2(0.0, 0.0);
     float3 L = float3(dir_xy * xy_scale, side_z);
@@ -135,7 +135,7 @@ float trace_3d_shadow(float2 uv, float depth_here, float2 light_xy)
     float m6 = matte.Sample(linear_clamp, p).r;
     occ = max(occ, saturate((d6 - depth_here - bias * 2.8) * 5.0) * m6 * 0.35);
 
-    return 1.0 - occ * 0.58;
+    return 1.0 - occ * 0.68;
 }
 
 float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
@@ -249,18 +249,18 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
     float3 bg_avg_lin = (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7) * 0.125;
     float bg_l_lin = max(rgb_luma(bg_avg_lin), 0.008);
 
-    // 1. Soft, low-chroma indirect room ambient fill (gentle enough that moving near a
-    //    bright light leaves the away-facing side of your face in genuine natural shadow!)
-    float3 front_env = lerp(float3(bg_l_lin, bg_l_lin, bg_l_lin), bg_avg_lin, 0.28);
-    float3 front_bounce = front_env * (0.34 * saturate(N.z * 0.50 + 0.50));
+    // 1. Subtle low-chroma indirect room ambient fill so the side of your face facing
+    //    AWAY from a nearby bright lamp actually drops into a real, deep shadow!
+    float3 front_env = lerp(float3(bg_l_lin, bg_l_lin, bg_l_lin), bg_avg_lin, 0.25);
+    float3 front_bounce = front_env * (0.18 * saturate(N.z * 0.45 + 0.55));
 
-    // 2. Spatially attenuated directional diffuse (65% chroma preserves rich warm/cool split)
+    // 2. Spatially attenuated directional diffuse (70% chroma preserves rich warm/cool split)
     float side_l = rgb_luma(side_diff);
-    side_diff = lerp(float3(side_l, side_l, side_l), side_diff, 0.65) * (0.65 * shadow_vis);
+    side_diff = lerp(float3(side_l, side_l, side_l), side_diff, 0.70) * (0.85 * shadow_vis);
 
     // 3. Strictly directional Fresnel back-rim on grazing 3D edges facing the light
     float fresnel = pow(saturate(1.0 - N.z), 2.8);
-    rim_env *= 0.22;
+    rim_env *= 0.24;
 
     // 4. Local direct occlusion backlight: use 80% bg_smooth + 20% live bg_image ONLY for
     //    subtle hair/silhouette edge translucency (never strobing the front of your face!)
@@ -269,28 +269,32 @@ float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
     float3 bg_local_lin = lerp(bg_local_smooth, bg_local_live, 0.20);
     float local_bright_smooth = smoothstep(0.12, 0.65, rgb_luma(bg_local_smooth));
     float local_bright_edge = smoothstep(0.10, 0.60, rgb_luma(bg_local_lin));
-    // Gentle silhouette darkening on front-facing center when directly blocking a bright light
-    float backlit_shade = 1.0 - local_bright_smooth * saturate(N.z) * (0.24 * strength);
+    // Silhouette darkening on front-facing center when directly blocking a bright light
+    float backlit_shade = 1.0 - local_bright_smooth * saturate(N.z) * (0.34 * strength);
 
     // Gentle, rock-steady room exposure match + hue-preserving highlight compression
     float target_exp = clamp(pow(bg_l_lin / 0.09, 0.18), 0.72, 1.12);
     float3 total_irrad = front_bounce + side_diff;
-    float irrad_ref = max(rgb_luma(front_env * 0.70), 0.008);
+    float irrad_ref = max(rgb_luma(front_env * 0.62), 0.008);
 
-    // Gentle SH de-lighting removes part of original studio/monitor directional key light
+    // SH de-lighting cancels part of your real studio/monitor directional key light
+    // so the shadow side away from the virtual lamp actually gets dark!
     float delight = 1.0;
     if (use_3d_normals > 0.5) {
-        float s_orig = clamp(dot(orig_light_sh, float4(1.0, N.x, N.y, N.z)), 0.60, 1.55);
-        delight = pow(s_orig, -0.30 * strength);
+        float s_orig = clamp(dot(orig_light_sh, float4(1.0, N.x, N.y, N.z)), 0.55, 1.65);
+        delight = pow(s_orig, -0.50 * strength);
     }
 
     float3 L_raw = (total_irrad / irrad_ref) * (target_exp * ao * backlit_shade);
     float L_raw_l = max(rgb_luma(L_raw), 0.0001);
-    float L_comp_l = (L_raw_l / (1.0 + L_raw_l * 0.45)) * 1.38;
-    float3 L_target = L_raw * (L_comp_l / L_raw_l);
+    float L_comp_l = (L_raw_l / (1.0 + L_raw_l * 0.42)) * 1.42;
+    float3 L_target = max(L_raw * (L_comp_l / L_raw_l), float3(0.06, 0.06, 0.06));
 
-    // Pure linear multiplicative diffuse transport (dark clothes stay true black, zero flicker!)
-    float3 lit_diffuse = fg_lin * delight * lerp(float3(1.0, 1.0, 1.0), L_target, strength);
+    // Perceptual exponential blend (pow instead of linear lerp!) so shadows can actually
+    // deepen naturally at scene_match = 0.50 instead of being floored at 73% sRGB brightness!
+    float p_str = strength * 1.25;
+    float3 L_applied = pow(L_target, float3(p_str, p_str, p_str));
+    float3 lit_diffuse = fg_lin * delight * L_applied;
 
     // Grazing Fresnel back-rim sheen on 3D edges facing bright background lights
     float rim_bright = smoothstep(0.06, 0.45, rgb_luma(rim_env));

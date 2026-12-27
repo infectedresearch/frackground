@@ -38,6 +38,7 @@ struct FrackgroundFilter {
     gs_effect_t *effect = nullptr;
     gs_texrender_t *source_render = nullptr;
     gs_texrender_t *bg_render = nullptr;
+    gs_texrender_t *bg_smooth[2] = {nullptr, nullptr};
     obs_weak_source_t *bg_weak_source = nullptr;
     gs_stagesurf_t *stage_surfaces[2] = {nullptr, nullptr};
     gs_texture_t *matte_texture = nullptr;
@@ -61,10 +62,13 @@ struct FrackgroundFilter {
     uint64_t last_uploaded_matte_sequence = 0;
     uint64_t last_uploaded_depth_sequence = 0;
     int stage_index = 0;
+    int bg_smooth_idx = 0;
     int raw_frame_grace = 0;
     int bg_resolve_cooldown = 0;
     bool stage_valid[2] = {false, false};
+    bool bg_smooth_valid = false;
     bool rendering_bg = false;
+    float last_tick_seconds = 1.0f / 60.0f;
     float test_matte_strength = 0.0f;
     float foreground_protection = 0.75f;
     float edge_softness = 0.08f;
@@ -1047,6 +1051,12 @@ static void filter_destroy(void *data)
         gs_texrender_destroy(filter->source_render);
     if (filter->bg_render)
         gs_texrender_destroy(filter->bg_render);
+    for (auto *&rt : filter->bg_smooth) {
+        if (rt) {
+            gs_texrender_destroy(rt);
+            rt = nullptr;
+        }
+    }
     reset_stage_surfaces(filter);
     if (filter->matte_texture)
         gs_texture_destroy(filter->matte_texture);
@@ -1126,13 +1136,16 @@ static bool enum_scenes_for_bg(void *param, obs_source_t *scene_src)
     return true;
 }
 
-static void filter_tick(void *data, float)
+static void filter_tick(void *data, float seconds)
 {
     auto *filter = static_cast<FrackgroundFilter *>(data);
     if (!filter || !filter->source)
         return;
 
+    filter->last_tick_seconds = std::clamp(seconds, 0.002f, 0.25f);
+
     if (filter->scene_match <= 0.001f) {
+        filter->bg_smooth_valid = false;
         if (filter->bg_weak_source) {
             obs_weak_source_release(filter->bg_weak_source);
             filter->bg_weak_source = nullptr;
@@ -1204,6 +1217,51 @@ static gs_texture_t *render_bg_for_relight(FrackgroundFilter *filter, obs_source
         tex = gs_texrender_get_texture(filter->bg_render);
     }
     filter->rendering_bg = false;
+
+    // Update a 16-bit float temporal EMA of the 128x72 background (~0.85s time constant)
+    // purely on the GPU so rapid oil-lamp flicker or falling snow never strobes front lighting.
+    if (tex && filter->effect) {
+        const int next_idx = 1 - filter->bg_smooth_idx;
+        if (!filter->bg_smooth[next_idx])
+            filter->bg_smooth[next_idx] = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+        gs_texrender_t *dst = filter->bg_smooth[next_idx];
+        gs_texture_t *prev =
+            (filter->bg_smooth_valid && filter->bg_smooth[filter->bg_smooth_idx])
+                ? gs_texrender_get_texture(filter->bg_smooth[filter->bg_smooth_idx])
+                : nullptr;
+        if (dst) {
+            const float alpha =
+                prev ? std::clamp(1.0f - std::exp(-filter->last_tick_seconds / 0.85f), 0.005f, 0.25f) : 1.0f;
+            gs_texrender_reset(dst);
+            if (gs_texrender_begin(dst, kBgW, kBgH)) {
+                gs_ortho(0.0f, static_cast<float>(kBgW), 0.0f, static_cast<float>(kBgH), -100.0f, 100.0f);
+                gs_matrix_push();
+                gs_matrix_identity();
+                gs_blend_state_push();
+                gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+                gs_eparam_t *p_cur = gs_effect_get_param_by_name(filter->effect, "image");
+                gs_eparam_t *p_prev = gs_effect_get_param_by_name(filter->effect, "bg_image");
+                gs_eparam_t *p_alpha = gs_effect_get_param_by_name(filter->effect, "bg_smooth_alpha");
+                if (p_cur)
+                    gs_effect_set_texture(p_cur, tex);
+                if (p_prev)
+                    gs_effect_set_texture(p_prev, prev ? prev : tex);
+                if (p_alpha)
+                    gs_effect_set_float(p_alpha, alpha);
+
+                while (gs_effect_loop(filter->effect, "SmoothBg")) {
+                    gs_draw_sprite(tex, 0, kBgW, kBgH);
+                }
+
+                gs_blend_state_pop();
+                gs_matrix_pop();
+                gs_texrender_end(dst);
+                filter->bg_smooth_idx = next_idx;
+                filter->bg_smooth_valid = true;
+            }
+        }
+    }
 
     obs_source_release(bg);
     return tex;
@@ -1355,6 +1413,18 @@ static void filter_render(void *data, gs_effect_t *)
             gs_effect_set_texture(bg_param, bg_tex);
         else if (filter->matte_texture)
             gs_effect_set_texture(bg_param, filter->matte_texture);
+    }
+
+    gs_texture_t *bg_smooth_tex =
+        (bg_tex && filter->bg_smooth_valid && filter->bg_smooth[filter->bg_smooth_idx])
+            ? gs_texrender_get_texture(filter->bg_smooth[filter->bg_smooth_idx])
+            : bg_tex;
+    gs_eparam_t *bg_smooth_param = gs_effect_get_param_by_name(filter->effect, "bg_smooth");
+    if (bg_smooth_param) {
+        if (bg_smooth_tex)
+            gs_effect_set_texture(bg_smooth_param, bg_smooth_tex);
+        else if (filter->matte_texture)
+            gs_effect_set_texture(bg_smooth_param, filter->matte_texture);
     }
 
     obs_source_process_filter_end(filter->source, filter->effect, width, height);

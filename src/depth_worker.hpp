@@ -35,6 +35,7 @@ public:
 
     bool submit_rgb_u8(std::vector<uint8_t> rgb_u8, int width, int height, std::vector<uint8_t> matte_u8,
                        int matte_width, int matte_height);
+    void acquire_buffers(std::vector<uint8_t> &rgb_u8, std::vector<uint8_t> &matte_u8);
 
     bool latest_normal_ao(int &width, int &height, std::vector<uint8_t> &rgba,
                           std::array<float, 4> &orig_light_sh, std::array<float, 4> &fg_tone_stats) const;
@@ -63,6 +64,8 @@ private:
     std::vector<uint8_t> pending_matte_;
     int pending_matte_w_ = 0;
     int pending_matte_h_ = 0;
+    std::vector<uint8_t> recycled_rgb_;
+    std::vector<uint8_t> recycled_matte_;
 
     std::chrono::steady_clock::time_point last_submit_time_{};
 

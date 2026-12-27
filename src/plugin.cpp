@@ -63,7 +63,10 @@ struct FrackgroundFilter {
     ModelRuntimeConfig model_config;
     std::vector<uint8_t> matte_upload;
     std::vector<uint8_t> normal_ao_upload;
-    std::deque<FrameSyncEntry> frame_ring;
+    static constexpr size_t kFramePoolSize = 4;
+    std::array<FrameSyncEntry, kFramePoolSize> frame_pool;
+    size_t frame_ring_head = 0;
+    size_t frame_ring_count = 0;
     std::atomic<uint64_t> displayed_submit_id{0};
     std::array<float, 4> orig_light_sh{1.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> fg_tone_stats{0.0f, 0.0f, 0.0f, 0.0f};
@@ -495,7 +498,8 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->logged_filter_video_ready = false;
     filter->logged_submit_dropped = false;
     filter->last_uploaded_matte_sequence = 0;
-    filter->frame_ring.clear();
+    filter->frame_ring_head = 0;
+    filter->frame_ring_count = 0;
     filter->displayed_submit_id.store(0, std::memory_order_release);
     filter->matte_upload_log_count = 0;
     filter->submit_log_count = 0;
@@ -772,9 +776,9 @@ static std::vector<float> convert_frame_to_rgb_chw(const obs_source_frame *frame
     return rgb;
 }
 
-static std::vector<uint8_t> convert_frame_to_rgb_u8(const obs_source_frame *frame, int out_w, int out_h)
+static void convert_frame_to_rgb_u8(const obs_source_frame *frame, int out_w, int out_h, std::vector<uint8_t> &out)
 {
-    std::vector<uint8_t> out(static_cast<size_t>(3 * out_w * out_h));
+    out.resize(static_cast<size_t>(3 * out_w * out_h));
     const float scale_x = static_cast<float>(frame->width) / static_cast<float>(out_w);
     const float scale_y = static_cast<float>(frame->height) / static_cast<float>(out_h);
     const int max_x = static_cast<int>(frame->width) - 1;
@@ -810,7 +814,7 @@ static std::vector<uint8_t> convert_frame_to_rgb_u8(const obs_source_frame *fram
                 dst[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>(b * 255.0f + 0.5f);
             }
         }
-        return out;
+        return;
     }
 
     for (int y = 0; y < out_h; ++y) {
@@ -827,7 +831,6 @@ static std::vector<uint8_t> convert_frame_to_rgb_u8(const obs_source_frame *fram
             dst[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
         }
     }
-    return out;
 }
 
 static bool describe_frame_planes(enum video_format format, uint32_t w, uint32_t h,
@@ -961,8 +964,11 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
         const size_t src_w = frame->width;
         const size_t src_h = frame->height;
         const size_t uv_h = (src_h + 1) / 2;
-        std::vector<uint8_t> y_plane(src_w * src_h);
-        std::vector<uint8_t> uv_plane(src_w * uv_h);
+        std::vector<uint8_t> y_plane;
+        std::vector<uint8_t> uv_plane;
+        filter->inference_worker->acquire_nv12_buffers(y_plane, uv_plane);
+        y_plane.resize(src_w * src_h);
+        uv_plane.resize(src_w * uv_h);
         if (frame->linesize[0] == src_w) {
             std::memcpy(y_plane.data(), frame->data[0], y_plane.size());
         } else {
@@ -1004,54 +1010,67 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
         filter->raw_frame_grace = 120;
 
         // Feed compact 392x224 frame to the async 3D depth worker (~20 Hz) once
-        // the primary RVM model is warmed up, avoiding startup CUDA contention.
+        // the primary RVM model is warmed up, reusing pre-allocated buffers (zero mmap!).
         if (filter->logged_first_matte && filter->depth_worker && filter->scene_match > 0.001f &&
             filter->depth_worker->ready_for_frame()) {
-            auto rgb_small = convert_frame_to_rgb_u8(frame, DepthWorker::kDepthWidth, DepthWorker::kDepthHeight);
+            std::vector<uint8_t> rgb_small;
             std::vector<uint8_t> matte_copy;
+            filter->depth_worker->acquire_buffers(rgb_small, matte_copy);
+            convert_frame_to_rgb_u8(frame, DepthWorker::kDepthWidth, DepthWorker::kDepthHeight, rgb_small);
             int mw = 0, mh = 0;
             bool is_rgba = false;
             if (filter->inference_worker->latest_matte_bytes(mw, mh, matte_copy, is_rgba) && !is_rgba) {
                 filter->depth_worker->submit_rgb_u8(std::move(rgb_small), DepthWorker::kDepthWidth,
                                                     DepthWorker::kDepthHeight, std::move(matte_copy), mw, mh);
             } else {
+                matte_copy.clear();
                 filter->depth_worker->submit_rgb_u8(std::move(rgb_small), DepthWorker::kDepthWidth,
-                                                    DepthWorker::kDepthHeight, {}, 0, 0);
+                                                    DepthWorker::kDepthHeight, std::move(matte_copy), 0, 0);
             }
         }
 
-        // Zero-blocking frame-synchronized delay ring: buffer the incoming frame
-        // and output the newest buffered frame whose matte has already finished,
-        // eliminating 1-frame motion trails without ever blocking filter_video!
-        if (!filter->frame_ring.empty()) {
-            const auto &front = filter->frame_ring.front();
+        // Zero-blocking, zero-allocation frame-synchronized ring buffer:
+        // reuses 4 pre-allocated frame slots (zero mmap/munmap page faults inside filter_mutex!)
+        // to pair each displayed frame with its exact completed matte.
+        if (filter->frame_ring_count > 0) {
+            const auto &front = filter->frame_pool[filter->frame_ring_head];
             if (front.format != frame->format || front.width != frame->width || front.height != frame->height ||
                 front.flip != frame->flip) {
-                filter->frame_ring.clear();
+                filter->frame_ring_head = 0;
+                filter->frame_ring_count = 0;
                 filter->displayed_submit_id.store(0, std::memory_order_release);
             }
         }
 
-        FrameSyncEntry cur_entry;
-        if (capture_frame_sync_entry(frame, submit_id, cur_entry)) {
-            filter->frame_ring.push_back(std::move(cur_entry));
-            while (filter->frame_ring.size() > 3)
-                filter->frame_ring.pop_front();
+        if (filter->frame_ring_count >= 3) {
+            filter->frame_ring_head = (filter->frame_ring_head + 1) % FrackgroundFilter::kFramePoolSize;
+            --filter->frame_ring_count;
+        }
+        const size_t tail_idx =
+            (filter->frame_ring_head + filter->frame_ring_count) % FrackgroundFilter::kFramePoolSize;
+        if (capture_frame_sync_entry(frame, submit_id, filter->frame_pool[tail_idx])) {
+            ++filter->frame_ring_count;
 
             const uint64_t completed_id = filter->inference_worker->completed_submit_id();
-            int match_idx = -1;
-            for (int i = static_cast<int>(filter->frame_ring.size()) - 1; i >= 0; --i) {
-                if (filter->frame_ring[static_cast<size_t>(i)].submit_id <= completed_id) {
-                    match_idx = i;
+            int match_offset = -1;
+            for (int offset = static_cast<int>(filter->frame_ring_count) - 1; offset >= 0; --offset) {
+                const size_t idx =
+                    (filter->frame_ring_head + static_cast<size_t>(offset)) % FrackgroundFilter::kFramePoolSize;
+                if (filter->frame_pool[idx].submit_id <= completed_id) {
+                    match_offset = offset;
                     break;
                 }
             }
-            if (match_idx >= 0) {
-                const auto &matched = filter->frame_ring[static_cast<size_t>(match_idx)];
+            if (match_offset >= 0) {
+                const size_t idx =
+                    (filter->frame_ring_head + static_cast<size_t>(match_offset)) % FrackgroundFilter::kFramePoolSize;
+                const auto &matched = filter->frame_pool[idx];
                 write_frame_sync_entry(frame, matched);
                 filter->displayed_submit_id.store(matched.submit_id, std::memory_order_release);
-                filter->frame_ring.erase(filter->frame_ring.begin(),
-                                         filter->frame_ring.begin() + match_idx + 1);
+                const size_t pop_count = static_cast<size_t>(match_offset) + 1;
+                filter->frame_ring_head =
+                    (filter->frame_ring_head + pop_count) % FrackgroundFilter::kFramePoolSize;
+                filter->frame_ring_count -= pop_count;
             }
         }
     } else if (!filter->logged_submit_dropped) {

@@ -253,6 +253,15 @@ bool DepthWorker::ready_for_frame() const
     return (now - last_submit_time_) >= std::chrono::milliseconds(48);
 }
 
+void DepthWorker::acquire_buffers(std::vector<uint8_t> &rgb_u8, std::vector<uint8_t> &matte_u8)
+{
+    std::lock_guard lock(mutex_);
+    if (!recycled_rgb_.empty())
+        rgb_u8.swap(recycled_rgb_);
+    if (!recycled_matte_.empty())
+        matte_u8.swap(recycled_matte_);
+}
+
 bool DepthWorker::submit_rgb_u8(std::vector<uint8_t> rgb_u8, int width, int height, std::vector<uint8_t> matte_u8,
                                 int matte_width, int matte_height)
 {
@@ -263,6 +272,10 @@ bool DepthWorker::submit_rgb_u8(std::vector<uint8_t> rgb_u8, int width, int heig
         std::lock_guard lock(mutex_);
         if (!running_ || !loaded_ || !enabled_)
             return false;
+        if (!pending_rgb_.empty() && recycled_rgb_.capacity() < pending_rgb_.capacity())
+            recycled_rgb_.swap(pending_rgb_);
+        if (!pending_matte_.empty() && recycled_matte_.capacity() < pending_matte_.capacity())
+            recycled_matte_.swap(pending_matte_);
         pending_rgb_ = std::move(rgb_u8);
         pending_w_ = width;
         pending_h_ = height;
@@ -327,13 +340,14 @@ void DepthWorker::run()
     bool tone_initialized = false;
     bool logged_ok = false;
 
+    std::vector<uint8_t> rgb;
+    std::vector<uint8_t> matte;
+
     while (true) {
         std::string model_path;
         bool enabled = false;
         bool do_reconf = false;
         bool do_frame = false;
-        std::vector<uint8_t> rgb;
-        std::vector<uint8_t> matte;
         int w = 0, h = 0, mw = 0, mh = 0;
 
         {
@@ -348,10 +362,10 @@ void DepthWorker::run()
                 reconfigure_ = false;
                 do_reconf = true;
             } else if (frame_pending_) {
-                rgb = std::move(pending_rgb_);
+                rgb.swap(pending_rgb_);
                 w = pending_w_;
                 h = pending_h_;
-                matte = std::move(pending_matte_);
+                matte.swap(pending_matte_);
                 mw = pending_matte_w_;
                 mh = pending_matte_h_;
                 frame_pending_ = false;
@@ -625,6 +639,10 @@ void DepthWorker::run()
         latest_h_ = h;
         latest_orig_sh_ = sh_ema;
         latest_fg_tone_ = tone_initialized ? tone_ema : std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
+        if (recycled_rgb_.capacity() < rgb.capacity())
+            recycled_rgb_.swap(rgb);
+        if (recycled_matte_.capacity() < matte.capacity())
+            recycled_matte_.swap(matte);
         ++latest_sequence_;
     }
 }

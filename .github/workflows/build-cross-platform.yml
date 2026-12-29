@@ -104,6 +104,7 @@ jobs:
         run: |
           $root = (Get-Location).Path
           cmake -S . -B build-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DFRACKGROUND_BUILD_E2E=ON `
             -DFRACKGROUND_OBS_INCLUDE_DIR="$root\deps\obs-src\libobs" `
             -DFRACKGROUND_OBS_LIB="$root\deps\obs\obs.lib" `
             -DFRACKGROUND_ORT_INCLUDE_DIR="$root\deps\ort-dml\build\native\include" `
@@ -143,6 +144,32 @@ jobs:
 
           Get-ChildItem dist\frackground-$ver-windows-x64-installer.exe | Format-Table Name, Length
           Get-FileHash -Algorithm SHA256 dist\frackground-$ver-windows-x64-installer.exe
+
+      - name: Run real Windows installer and live libobs D3D11 E2E test
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $installer = (Resolve-Path "dist\frackground-$ver-windows-x64-installer.exe").Path
+          Write-Host "Installing $installer silently..."
+          $p = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer exited with code $($p.ExitCode)" }
+
+          $installedRoot = "C:\ProgramData\obs-studio\plugins\frackground"
+          $pluginBin = "$installedRoot\bin\64bit\frackground.dll"
+          $pluginData = "$installedRoot\data"
+          Get-ChildItem -Recurse $installedRoot | Select-Object FullName, Length
+          if (-not (Test-Path $pluginBin)) { throw "Installed plugin missing at $pluginBin" }
+          if (-not (Test-Path "$installedRoot\bin\64bit\onnxruntime.dll")) { throw "onnxruntime.dll missing" }
+          if (-not (Test-Path "$installedRoot\bin\64bit\DirectML.dll")) { throw "DirectML.dll missing" }
+          if (-not (Test-Path "$pluginData\frackground.effect")) { throw "frackground.effect missing" }
+
+          Copy-Item build-win64\frackground-e2e.exe deps\obs-bin\bin\64bit\frackground-e2e.exe -Force
+          Push-Location deps\obs-bin\bin\64bit
+          try {
+            .\frackground-e2e.exe $pluginBin $pluginData libobs-d3d11
+            if ($LASTEXITCODE -ne 0) { throw "frackground-e2e failed with code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
@@ -187,9 +214,9 @@ jobs:
           EOF
 
           hdiutil attach deps/obs-macos.dmg -nobrowse -readonly -mountpoint /tmp/obs-mnt
-          cp -R /tmp/obs-mnt/OBS.app/Contents/Frameworks/libobs.framework deps/obs-fw/
+          cp -R /tmp/obs-mnt/OBS.app deps/OBS.app
           hdiutil detach /tmp/obs-mnt
-          otool -D deps/obs-fw/libobs.framework/Versions/A/libobs
+          otool -D deps/OBS.app/Contents/Frameworks/libobs.framework/Versions/A/libobs
 
       - name: Fetch ONNX Runtime macOS arm64 (with CoreML EP)
         run: |
@@ -211,8 +238,9 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DFRACKGROUND_BUILD_E2E=ON \
             -DFRACKGROUND_OBS_INCLUDE_DIR="${ROOT}/deps/obs-src/libobs" \
-            -DFRACKGROUND_OBS_LIB="${ROOT}/deps/obs-fw/libobs.framework/Versions/A/libobs" \
+            -DFRACKGROUND_OBS_LIB="${ROOT}/deps/OBS.app/Contents/Frameworks/libobs.framework/Versions/A/libobs" \
             -DFRACKGROUND_ORT_INCLUDE_DIR="${ROOT}/deps/ort-macos/include" \
             -DFRACKGROUND_ORT_LIB="${ROOT}/deps/ort-macos/lib/libonnxruntime.dylib"
           cmake --build build-macos --parallel
@@ -231,6 +259,24 @@ jobs:
           bash scripts/package-macos.sh "${{ steps.meta.outputs.version }}" "$(pwd)/build-macos" "$(pwd)/deps/ort-macos/lib"
           ls -lh dist/frackground-*-macos-arm64.pkg
           shasum -a 256 dist/frackground-*-macos-arm64.pkg
+
+      - name: Run real macOS .pkg installer and live libobs Metal/OpenGL E2E test
+        run: |
+          ver="${{ steps.meta.outputs.version }}"
+          pkg="$(pwd)/dist/frackground-${ver}-macos-arm64.pkg"
+          echo "Installing ${pkg}..."
+          sudo installer -pkg "${pkg}" -target /
+          installed="/Library/Application Support/obs-studio/plugins/frackground.plugin"
+          ls -la "${installed}/Contents/MacOS" "${installed}/Contents/Frameworks" "${installed}/Contents/Resources"
+          codesign --verify --deep --strict "${installed}"
+
+          cp build-macos/frackground-e2e deps/OBS.app/Contents/MacOS/frackground-e2e
+          codesign --force --sign - deps/OBS.app/Contents/MacOS/frackground-e2e
+          (cd deps/OBS.app/Contents/MacOS && \
+            ./frackground-e2e \
+              "${installed}/Contents/MacOS/frackground" \
+              "${installed}/Contents/Resources" \
+              libobs-metal)
 
       - name: Upload macOS .pkg installer artifact
         uses: actions/upload-artifact@v4

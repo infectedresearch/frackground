@@ -156,3 +156,23 @@ target_include_directories(frackground-probe PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(frackground-probe PRIVATE ${ORT_LINK_LIB} Threads::Threads)
+
+option(FRACKGROUND_BUILD_E2E "Build real libobs end-to-end integration test" OFF)
+if(FRACKGROUND_BUILD_E2E)
+  add_executable(frackground-e2e tools/test_obs_e2e.cpp)
+  if(MSVC)
+    target_compile_options(frackground-e2e PRIVATE /W3 /EHsc /utf-8)
+  else()
+    target_compile_options(frackground-e2e PRIVATE -Wall -Wextra)
+  endif()
+  target_include_directories(frackground-e2e PRIVATE ${OBS_INCLUDE_DIRS})
+  if(OBS_LINK_DIRS)
+    target_link_directories(frackground-e2e PRIVATE ${OBS_LINK_DIRS})
+  endif()
+  target_link_libraries(frackground-e2e PRIVATE ${OBS_LINK_LIBS} Threads::Threads)
+  if(APPLE)
+    set_target_properties(frackground-e2e PROPERTIES
+      BUILD_RPATH "@executable_path;@executable_path/../Frameworks"
+    )
+  endif()
+endif()

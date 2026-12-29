@@ -23,7 +23,7 @@ source=(
   'MaskRCNN-12-int8.onnx::https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/mask-rcnn/model/MaskRCNN-12-int8.onnx'
 )
 sha256sums=(
-  'SKIP'
+  '759f7155c97d2e7dab177226ac998e9dbf8b60d97e2096fe347fe2809edc0e4d'
   '6a0d5ce6cc17702613be548559879b4521ed424cfe14ddc48d1acaa44d616f64'
   'a9266f5046411d604bbff38e18c54bf8c70d85d93bbc400564697590f5712738'
   '2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04'

@@ -191,6 +191,15 @@ uint64_t InferenceWorker::submit_bgr3(std::vector<uint8_t> packed_bgr, int width
     return submit_id;
 }
 
+void InferenceWorker::acquire_nv12_buffers(std::vector<uint8_t> &y_plane, std::vector<uint8_t> &uv_plane)
+{
+    std::lock_guard lock(mutex_);
+    if (!recycled_nv12_y_.empty())
+        y_plane.swap(recycled_nv12_y_);
+    if (!recycled_nv12_uv_.empty())
+        uv_plane.swap(recycled_nv12_uv_);
+}
+
 uint64_t InferenceWorker::submit_nv12(std::vector<uint8_t> y_plane, std::vector<uint8_t> uv_plane, int src_width,
                                       int src_height, bool full_range, bool flip, int dst_width, int dst_height,
                                       float downsample_ratio)
@@ -208,6 +217,11 @@ uint64_t InferenceWorker::submit_nv12(std::vector<uint8_t> y_plane, std::vector<
         if (!running_ || !loaded_)
             return 0;
 
+        // Recycle any overwritten pending NV12 buffers instead of unmapping them.
+        if (!pending_nv12_y_.empty() && recycled_nv12_y_.capacity() < pending_nv12_y_.capacity())
+            recycled_nv12_y_.swap(pending_nv12_y_);
+        if (!pending_nv12_uv_.empty() && recycled_nv12_uv_.capacity() < pending_nv12_uv_.capacity())
+            recycled_nv12_uv_.swap(pending_nv12_uv_);
         pending_nv12_y_ = std::move(y_plane);
         pending_nv12_uv_ = std::move(uv_plane);
         pending_nv12_src_width_ = src_width;
@@ -284,6 +298,58 @@ uint64_t InferenceWorker::latest_matte_sequence() const
     return latest_matte_sequence_;
 }
 
+uint64_t InferenceWorker::completed_submit_id() const
+{
+    std::lock_guard lock(mutex_);
+    return completed_submit_id_;
+}
+
+uint64_t InferenceWorker::matte_sequence_for_submit(uint64_t target_submit_id) const
+{
+    std::lock_guard lock(mutex_);
+    if (matte_history_count_ == 0)
+        return latest_matte_sequence_;
+    const size_t newest_idx = (matte_history_next_ + kMaxMatteHistory - 1) % kMaxMatteHistory;
+    if (target_submit_id == 0)
+        return matte_history_[newest_idx].sequence;
+    for (size_t k = 0; k < matte_history_count_; ++k) {
+        const size_t idx = (matte_history_next_ + kMaxMatteHistory - 1 - k) % kMaxMatteHistory;
+        if (matte_history_[idx].submit_id <= target_submit_id)
+            return matte_history_[idx].sequence;
+    }
+    const size_t oldest_idx = (matte_history_next_ + kMaxMatteHistory - matte_history_count_) % kMaxMatteHistory;
+    return matte_history_[oldest_idx].sequence;
+}
+
+bool InferenceWorker::matte_for_submit(uint64_t target_submit_id, uint64_t &out_sequence, int &width, int &height,
+                                       std::vector<uint8_t> &bytes, bool &is_rgba) const
+{
+    std::lock_guard lock(mutex_);
+    if (matte_history_count_ == 0)
+        return false;
+    const size_t newest_idx = (matte_history_next_ + kMaxMatteHistory - 1) % kMaxMatteHistory;
+    const MatteHistoryEntry *chosen = &matte_history_[newest_idx];
+    if (target_submit_id != 0) {
+        const size_t oldest_idx = (matte_history_next_ + kMaxMatteHistory - matte_history_count_) % kMaxMatteHistory;
+        chosen = &matte_history_[oldest_idx];
+        for (size_t k = 0; k < matte_history_count_; ++k) {
+            const size_t idx = (matte_history_next_ + kMaxMatteHistory - 1 - k) % kMaxMatteHistory;
+            if (matte_history_[idx].submit_id <= target_submit_id) {
+                chosen = &matte_history_[idx];
+                break;
+            }
+        }
+    }
+    if (chosen->bytes.empty() || chosen->width <= 0 || chosen->height <= 0)
+        return false;
+    out_sequence = chosen->sequence;
+    width = chosen->width;
+    height = chosen->height;
+    is_rgba = chosen->is_rgba;
+    bytes.assign(chosen->bytes.begin(), chosen->bytes.end());
+    return true;
+}
+
 std::string InferenceWorker::status() const
 {
     std::lock_guard lock(mutex_);
@@ -311,6 +377,9 @@ bool InferenceWorker::using_cuda() const
 void InferenceWorker::run()
 {
     std::vector<uint16_t> fp16_scratch;
+    MatteFrameResult result;
+    std::vector<uint8_t> frame_nv12_y;
+    std::vector<uint8_t> frame_nv12_uv;
 
     while (true) {
         std::string model_path;
@@ -318,8 +387,6 @@ void InferenceWorker::run()
         std::vector<float> frame;
         std::vector<uint16_t> frame_fp16;
         std::vector<uint8_t> frame_bgr3;
-        std::vector<uint8_t> frame_nv12_y;
-        std::vector<uint8_t> frame_nv12_uv;
         int nv12_src_width = 0;
         int nv12_src_height = 0;
         bool nv12_full_range = false;
@@ -354,8 +421,8 @@ void InferenceWorker::run()
                 frame_is_bgr3 = pending_is_bgr3_;
                 frame_is_nv12 = pending_is_nv12_;
                 if (pending_is_nv12_) {
-                    frame_nv12_y = std::move(pending_nv12_y_);
-                    frame_nv12_uv = std::move(pending_nv12_uv_);
+                    frame_nv12_y.swap(pending_nv12_y_);
+                    frame_nv12_uv.swap(pending_nv12_uv_);
                     nv12_src_width = pending_nv12_src_width_;
                     nv12_src_height = pending_nv12_src_height_;
                     nv12_full_range = pending_nv12_full_range_;
@@ -413,6 +480,9 @@ void InferenceWorker::run()
                 last_inference_ms_ = 0;
                 latest_matte_ = {};
                 latest_matte_u8_.clear();
+                matte_history_count_ = 0;
+                matte_history_next_ = 0;
+                completed_submit_id_ = 0;
                 matte_u8_width_ = 0;
                 matte_u8_height_ = 0;
                 matte_is_rgba_ = false;
@@ -424,7 +494,11 @@ void InferenceWorker::run()
         }
 
         if (should_run_frame) {
-            MatteFrameResult result;
+            result.width = 0;
+            result.height = 0;
+            result.alpha.clear();
+            result.alpha_u8.clear();
+            result.is_rgba = false;
             std::string error;
             const auto start = std::chrono::steady_clock::now();
             bool ok = false;
@@ -441,6 +515,14 @@ void InferenceWorker::run()
                                          frame_nv12_uv.data(), static_cast<uint32_t>(nv12_src_width), nv12_src_width,
                                          nv12_src_height, nv12_full_range, nv12_flip, frame_width, frame_height,
                                          fp16_scratch.data());
+                // Recycle NV12 buffers immediately back to producer before running GPU inference!
+                {
+                    std::lock_guard lock(mutex_);
+                    if (recycled_nv12_y_.capacity() < frame_nv12_y.capacity())
+                        recycled_nv12_y_.swap(frame_nv12_y);
+                    if (recycled_nv12_uv_.capacity() < frame_nv12_uv.capacity())
+                        recycled_nv12_uv_.swap(frame_nv12_uv);
+                }
                 ok = backend_.run_rvm_frame_fp16(fp16_scratch, frame_width, frame_height, downsample_ratio, result,
                                                  error);
             } else if (frame_is_bgr3) {
@@ -462,8 +544,8 @@ void InferenceWorker::run()
                 std::lock_guard lock(mutex_);
                 if (ok) {
                     if (!result.alpha_u8.empty()) {
-                        latest_matte_u8_ = std::move(result.alpha_u8);
-                        matte_is_rgba_ = false;
+                        latest_matte_u8_.swap(result.alpha_u8);
+                        matte_is_rgba_ = result.is_rgba;
                     } else {
                         alpha_to_u8(result.alpha, latest_matte_u8_);
                         matte_is_rgba_ = false;
@@ -472,11 +554,21 @@ void InferenceWorker::run()
                     matte_u8_height_ = result.height;
                     latest_matte_.width = result.width;
                     latest_matte_.height = result.height;
-                    latest_matte_.alpha = std::move(result.alpha);
+                    latest_matte_.alpha.swap(result.alpha);
                     last_inference_ms_ = static_cast<int>(elapsed_ms);
                     ++latest_matte_sequence_;
                     if (submit_id > completed_submit_id_)
                         completed_submit_id_ = submit_id;
+                    auto &slot = matte_history_[matte_history_next_];
+                    slot.submit_id = submit_id;
+                    slot.sequence = latest_matte_sequence_;
+                    slot.width = matte_u8_width_;
+                    slot.height = matte_u8_height_;
+                    slot.is_rgba = matte_is_rgba_;
+                    slot.bytes.assign(latest_matte_u8_.begin(), latest_matte_u8_.end());
+                    matte_history_next_ = (matte_history_next_ + 1) % kMaxMatteHistory;
+                    if (matte_history_count_ < kMaxMatteHistory)
+                        ++matte_history_count_;
                     status_ = "Inference ok; last frame " + std::to_string(elapsed_ms) + " ms";
                     if (!logged_inference_ok_) {
                         blog(LOG_INFO, "[frackground] %s; matte=%dx%d", status_.c_str(), matte_u8_width_,

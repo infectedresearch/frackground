@@ -379,8 +379,8 @@ inline uint8_t to_u8_clamped(float v)
 // locks solid foreground (> 0.90 -> 1) so hats/clothes never shimmer translucent.
 inline uint8_t clean_alpha_to_u8(float a)
 {
-    constexpr float kFloor = 0.05f;
-    constexpr float kCeil = 0.90f;
+    constexpr float kFloor = 0.06f;
+    constexpr float kCeil = 0.96f;
     constexpr float kInvRange = 1.0f / (kCeil - kFloor);
     if (a <= kFloor)
         return 0;
@@ -403,18 +403,30 @@ void pack_rvm_f16_to_rgba8(const uint16_t *fgr_f16, const uint16_t *pha_f16, int
 
         for (size_t y = y0; y < y1; ++y) {
             const size_t row_off = y * static_cast<size_t>(width);
-            convert_f16_to_f32_serial(fgr_f16 + row_off, row_r.data(), static_cast<size_t>(width));
-            convert_f16_to_f32_serial(fgr_f16 + plane + row_off, row_g.data(), static_cast<size_t>(width));
-            convert_f16_to_f32_serial(fgr_f16 + plane * 2 + row_off, row_b.data(), static_cast<size_t>(width));
             convert_f16_to_f32_serial(pha_f16 + row_off, row_a.data(), static_cast<size_t>(width));
 
             uint8_t *out = dst_rgba + row_off * 4;
+            bool any_fg = false;
+            for (int x = 0; x < width; ++x) {
+                const uint8_t a8 = clean_alpha_to_u8(row_a[static_cast<size_t>(x)]);
+                out[static_cast<size_t>(x) * 4 + 3] = a8;
+                if (a8 != 0)
+                    any_fg = true;
+            }
+            if (!any_fg) {
+                std::memset(out, 0, static_cast<size_t>(width) * 4);
+                continue;
+            }
+
+            convert_f16_to_f32_serial(fgr_f16 + row_off, row_r.data(), static_cast<size_t>(width));
+            convert_f16_to_f32_serial(fgr_f16 + plane + row_off, row_g.data(), static_cast<size_t>(width));
+            convert_f16_to_f32_serial(fgr_f16 + plane * 2 + row_off, row_b.data(), static_cast<size_t>(width));
+
             for (int x = 0; x < width; ++x) {
                 const size_t xi = static_cast<size_t>(x);
                 out[xi * 4 + 0] = to_u8_clamped(row_r[xi]);
                 out[xi * 4 + 1] = to_u8_clamped(row_g[xi]);
                 out[xi * 4 + 2] = to_u8_clamped(row_b[xi]);
-                out[xi * 4 + 3] = clean_alpha_to_u8(row_a[xi]);
             }
         }
     });

@@ -1,12 +1,22 @@
 uniform float4x4 ViewProj;
 uniform texture2d image;
 uniform texture2d matte;
+uniform texture2d bg_plate;
 uniform texture2d bg_image;
+uniform texture2d bg_smooth;
+uniform texture2d normal_ao;
 uniform float test_matte_strength;
 uniform float use_model_matte;
+uniform float matte_is_rgba;
+uniform float use_bg_plate;
+uniform float plate_has_prev;
 uniform float use_bg_relight;
+uniform float use_3d_normals;
 uniform float edge_softness;
 uniform float scene_match;
+uniform float bg_smooth_alpha;
+uniform float4 orig_light_sh;
+uniform float4 fg_tone_stats;
 uniform float2 matte_texel;
 uniform float2 bg_texel;
 uniform float debug_view;
@@ -40,113 +50,451 @@ float rgb_luma(float3 c)
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
-float3 sample_bg_blur(float2 uv)
+float sample_matte_alpha(float2 uv)
+{
+    float4 m = matte.Sample(linear_clamp, uv);
+    return matte_is_rgba > 0.5 ? m.a : m.r;
+}
+
+float3 srgb_to_lin(float3 c)
+{
+    return pow(saturate(c), float3(2.2, 2.2, 2.2));
+}
+
+float3 lin_to_srgb(float3 c)
+{
+    return pow(saturate(c), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+}
+
+float wrap_lambert_dir(float ndotl)
+{
+    float t = saturate((ndotl + 0.22) / 1.22);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Returns float4(diff_weight, rim_weight, dir_xy.x, dir_xy.y) for a 3D spatial room probe.
+// Uses strong inverse-square distance falloff and distance-independent spherical elevation so:
+//   - leaning close to a lamp lights the facing cheek strongly and drops the away cheek into deep shadow,
+//   - directly blocking a lamp shades the front of your face while backlighting the silhouette rim.
+float4 eval_spatial_weights(float2 uv, float3 N, float2 probe_uv, float weight_scale)
+{
+    float2 delta_xy = float2((probe_uv.x - uv.x) * 1.777, probe_uv.y - uv.y);
+    float d_xy = length(delta_xy);
+    float atten = (0.10 / (d_xy * d_xy * 3.5 + 0.05)) * weight_scale;
+    float is_side = smoothstep(0.05, 0.16, d_xy);
+    float side_z = lerp(-0.85, -0.05, is_side);
+    float xy_scale = sqrt(max(1.0 - side_z * side_z, 0.0));
+    float2 dir_xy = d_xy > 0.0001 ? (delta_xy / d_xy) : float2(0.0, 0.0);
+    float3 L = float3(dir_xy * xy_scale, side_z);
+    float diff_w = wrap_lambert_dir(dot(N, L)) * atten;
+    float rim_w = saturate(dot(N.xy, dir_xy)) * atten;
+    return float4(diff_w, rim_w, dir_xy.x, dir_xy.y);
+}
+
+float3 sample_bg_smooth_blur(float2 uv)
 {
     float2 r = bg_texel * 2.5;
-    float3 sum = bg_image.Sample(linear_clamp, uv).rgb * 0.20;
-    sum += bg_image.Sample(linear_clamp, uv + float2( r.x,  0.0)).rgb * 0.12;
-    sum += bg_image.Sample(linear_clamp, uv + float2(-r.x,  0.0)).rgb * 0.12;
-    sum += bg_image.Sample(linear_clamp, uv + float2( 0.0,  r.y)).rgb * 0.12;
-    sum += bg_image.Sample(linear_clamp, uv + float2( 0.0, -r.y)).rgb * 0.12;
-    sum += bg_image.Sample(linear_clamp, uv + float2( r.x,  r.y)).rgb * 0.08;
-    sum += bg_image.Sample(linear_clamp, uv + float2(-r.x,  r.y)).rgb * 0.08;
-    sum += bg_image.Sample(linear_clamp, uv + float2( r.x, -r.y)).rgb * 0.08;
-    sum += bg_image.Sample(linear_clamp, uv + float2(-r.x, -r.y)).rgb * 0.08;
+    float3 sum = bg_smooth.Sample(linear_clamp, uv).rgb * 0.36;
+    sum += bg_smooth.Sample(linear_clamp, uv + float2( r.x,  r.y)).rgb * 0.16;
+    sum += bg_smooth.Sample(linear_clamp, uv + float2(-r.x,  r.y)).rgb * 0.16;
+    sum += bg_smooth.Sample(linear_clamp, uv + float2( r.x, -r.y)).rgb * 0.16;
+    sum += bg_smooth.Sample(linear_clamp, uv + float2(-r.x, -r.y)).rgb * 0.16;
     return sum;
 }
 
-float3 apply_scene_match(float3 fg_color, float matte_alpha, float2 uv)
+// Screen-space 3D ray-marched self-shadowing across the Depth-Anything-V2 depth map.
+// Returns visibility in [0.42, 1.0]: 1.0 = lit, lower = cast shadow from nose/hand/collar/brow.
+float trace_3d_shadow(float2 uv, float depth_here, float2 light_xy)
 {
-    float3 color = fg_color;
+    float len_xy = length(light_xy);
+    if (len_xy < 0.05)
+        return 1.0;
+
+    float2 step_uv = (light_xy / len_xy) * float2(0.0085, 0.015);
+    float occ = 0.0;
+    float bias = 0.022;
+
+    // 6-step ray march toward the dominant light in screen-space 3D depth
+    float2 p = uv + step_uv;
+    float d1 = normal_ao.Sample(linear_clamp, p).b;
+    float m1 = sample_matte_alpha(p);
+    occ = max(occ, saturate((d1 - depth_here - bias) * 7.5) * m1 * 1.00);
+
+    p += step_uv;
+    float d2 = normal_ao.Sample(linear_clamp, p).b;
+    float m2 = sample_matte_alpha(p);
+    occ = max(occ, saturate((d2 - depth_here - bias * 1.3) * 7.0) * m2 * 0.90);
+
+    p += step_uv;
+    float d3 = normal_ao.Sample(linear_clamp, p).b;
+    float m3 = sample_matte_alpha(p);
+    occ = max(occ, saturate((d3 - depth_here - bias * 1.6) * 6.5) * m3 * 0.78);
+
+    p += step_uv;
+    float d4 = normal_ao.Sample(linear_clamp, p).b;
+    float m4 = sample_matte_alpha(p);
+    occ = max(occ, saturate((d4 - depth_here - bias * 2.0) * 6.0) * m4 * 0.65);
+
+    p += step_uv;
+    float d5 = normal_ao.Sample(linear_clamp, p).b;
+    float m5 = sample_matte_alpha(p);
+    occ = max(occ, saturate((d5 - depth_here - bias * 2.4) * 5.5) * m5 * 0.50);
+
+    p += step_uv;
+    float d6 = normal_ao.Sample(linear_clamp, p).b;
+    float m6 = sample_matte_alpha(p);
+    occ = max(occ, saturate((d6 - depth_here - bias * 2.8) * 5.0) * m6 * 0.35);
+
+    return 1.0 - occ * 0.68;
+}
+
+float3 apply_scene_match_pbr(float3 fg_srgb, float matte_alpha, float2 uv)
+{
     float strength = scene_match;
 
-    // 4x3 coarse environment probe across the auto-detected 128x72 background
-    float3 s00 = bg_image.Sample(linear_clamp, float2(0.15, 0.20)).rgb;
-    float3 s10 = bg_image.Sample(linear_clamp, float2(0.38, 0.20)).rgb;
-    float3 s20 = bg_image.Sample(linear_clamp, float2(0.62, 0.20)).rgb;
-    float3 s30 = bg_image.Sample(linear_clamp, float2(0.85, 0.20)).rgb;
+    // Sample 8 probes from the temporally-smoothed background (bg_smooth, ~0.85s EMA)
+    // positioned at their real 2D room coordinates so moving near a lamp updates both
+    // light direction AND inverse-square falloff per pixel!
+    float2 p0 = float2(0.18, 0.22);
+    float2 p1 = float2(0.24, 0.42);
+    float2 p2 = float2(0.20, 0.76);
+    float2 p3 = float2(0.82, 0.22);
+    float2 p4 = float2(0.78, 0.46);
+    float2 p5 = float2(0.80, 0.76);
+    float2 p6 = float2(0.50, 0.14);
+    float2 p7 = float2(0.50, 0.85);
 
-    float3 s01 = bg_image.Sample(linear_clamp, float2(0.15, 0.50)).rgb;
-    float3 s11 = bg_image.Sample(linear_clamp, float2(0.38, 0.50)).rgb;
-    float3 s21 = bg_image.Sample(linear_clamp, float2(0.62, 0.50)).rgb;
-    float3 s31 = bg_image.Sample(linear_clamp, float2(0.85, 0.50)).rgb;
+    float3 s0 = bg_smooth.Sample(linear_clamp, p0).rgb;
+    float3 s1 = bg_smooth.Sample(linear_clamp, p1).rgb;
+    float3 s2 = bg_smooth.Sample(linear_clamp, p2).rgb;
+    float3 s3 = bg_smooth.Sample(linear_clamp, p3).rgb;
+    float3 s4 = bg_smooth.Sample(linear_clamp, p4).rgb;
+    float3 s5 = bg_smooth.Sample(linear_clamp, p5).rgb;
+    float3 s6 = bg_smooth.Sample(linear_clamp, p6).rgb;
+    float3 s7 = bg_smooth.Sample(linear_clamp, p7).rgb;
 
-    float3 s02 = bg_image.Sample(linear_clamp, float2(0.15, 0.80)).rgb;
-    float3 s12 = bg_image.Sample(linear_clamp, float2(0.38, 0.80)).rgb;
-    float3 s22 = bg_image.Sample(linear_clamp, float2(0.62, 0.80)).rgb;
-    float3 s32 = bg_image.Sample(linear_clamp, float2(0.85, 0.80)).rgb;
+    // 4 outer corner probes from bg_smooth for rock-steady black floor & dynamic span
+    float3 e0 = bg_smooth.Sample(linear_clamp, float2(0.08, 0.10)).rgb;
+    float3 e1 = bg_smooth.Sample(linear_clamp, float2(0.92, 0.10)).rgb;
+    float3 e2 = bg_smooth.Sample(linear_clamp, float2(0.08, 0.90)).rgb;
+    float3 e3 = bg_smooth.Sample(linear_clamp, float2(0.92, 0.90)).rgb;
 
-    float3 bg_left  = (s00 + s10 + s01 + s11 + s02 + s12) * (1.0 / 6.0);
-    float3 bg_right = (s20 + s30 + s21 + s31 + s22 + s32) * (1.0 / 6.0);
-    float3 bg_avg   = (bg_left + bg_right) * 0.5;
+    float bg_min_l = rgb_luma(s0);
+    float bg_max_l = bg_min_l;
+    float tl;
+    tl = rgb_luma(s1); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s2); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s3); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s4); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s5); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s6); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(s7); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e0); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e1); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e2); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
+    tl = rgb_luma(e3); bg_min_l = min(bg_min_l, tl); bg_max_l = max(bg_max_l, tl);
 
-    float3 bg_min = s00;
-    float min_l = rgb_luma(s00);
-    float l;
-    l = rgb_luma(s10); if (l < min_l) { min_l = l; bg_min = s10; }
-    l = rgb_luma(s20); if (l < min_l) { min_l = l; bg_min = s20; }
-    l = rgb_luma(s30); if (l < min_l) { min_l = l; bg_min = s30; }
-    l = rgb_luma(s01); if (l < min_l) { min_l = l; bg_min = s01; }
-    l = rgb_luma(s11); if (l < min_l) { min_l = l; bg_min = s11; }
-    l = rgb_luma(s21); if (l < min_l) { min_l = l; bg_min = s21; }
-    l = rgb_luma(s31); if (l < min_l) { min_l = l; bg_min = s31; }
-    l = rgb_luma(s02); if (l < min_l) { min_l = l; bg_min = s02; }
-    l = rgb_luma(s12); if (l < min_l) { min_l = l; bg_min = s12; }
-    l = rgb_luma(s22); if (l < min_l) { min_l = l; bg_min = s22; }
-    l = rgb_luma(s32); if (l < min_l) { min_l = l; bg_min = s32; }
+    // Pre-PBR downward-only black-point match: if a camera has a washed-out lifted black
+    // pedestal (e.g. Limited-range HDMI decoded as Full -> ~19/255) above the background's
+    // shadows, pull it down to true black BEFORE linear PBR. On a calibrated camera with
+    // true blacks (~0-5/255), sub == 0 so this is a clean no-op — never lifting darks!
+    bool has_tone_stats = fg_tone_stats.w > 0.01;
+    float3 fg_ped = min(fg_tone_stats.rgb, float3(0.14, 0.14, 0.14));
+    float fg_black_l = rgb_luma(fg_tone_stats.rgb);
+    if (has_tone_stats) {
+        float has_darks = 1.0 - smoothstep(0.12, 0.22, fg_black_l);
+        float pull_amt = saturate(strength * 1.6) * has_darks;
+        float3 target_floor = float3(bg_min_l, bg_min_l, bg_min_l);
+        float3 sub = max(fg_ped - target_floor, float3(0.0, 0.0, 0.0)) * pull_amt;
+        fg_srgb = saturate((fg_srgb - sub) / max(float3(1.0, 1.0, 1.0) - sub, float3(0.55, 0.55, 0.55)));
+    }
 
-    // 1. Filmic midtone exposure match: pulls overly bright studio lighting
-    // naturally into dim cozy rooms (or lifts slightly in bright scenes).
-    float bg_avg_l = max(rgb_luma(bg_avg), 0.04);
-    float gamma = clamp(pow(0.26 / bg_avg_l, 0.32), 0.82, 1.48);
-    float gamma_eff = lerp(1.0, gamma, strength);
-    color = pow(max(color, float3(0.0001, 0.0001, 0.0001)), float3(gamma_eff, gamma_eff, gamma_eff));
+    float3 fg_lin = srgb_to_lin(fg_srgb);
 
-    // 2. Smooth directional ambient color harmony (warm left <-> cool right)
-    float left_l  = max(rgb_luma(bg_left), 0.04);
-    float right_l = max(rgb_luma(bg_right), 0.04);
-    float3 left_tint  = clamp(bg_left / left_l,   float3(0.55, 0.55, 0.55), float3(1.45, 1.45, 1.45));
-    float3 right_tint = clamp(bg_right / right_l, float3(0.55, 0.55, 0.55), float3(1.45, 1.45, 1.45));
+    // Unpack 3D normal (Nx, Ny -> reconstruct Nz), 3D Depth, and 3D Depth AO
+    float3 N = float3(0.0, 0.0, 1.0);
+    float depth_here = 0.5;
+    float ao = 1.0;
+    if (use_3d_normals > 0.5) {
+        float4 nao = normal_ao.Sample(linear_clamp, uv);
+        float2 nxy = nao.rg * 2.0 - float2(1.0, 1.0);
+        float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.02));
+        N = normalize(float3(nxy.x, nxy.y, nz));
+        depth_here = nao.b;
+        ao = nao.a;
+    }
 
-    float side_t = smoothstep(0.28, 0.68, uv.x);
-    float3 local_tint = lerp(left_tint, right_tint, side_t);
-    float side_rel = lerp(left_l, right_l, side_t) / bg_avg_l;
-    float side_gain = clamp(pow(max(side_rel, 0.05), 0.22), 0.85, 1.15);
+    float3 c0 = srgb_to_lin(s0);
+    float3 c1 = srgb_to_lin(s1);
+    float3 c2 = srgb_to_lin(s2);
+    float3 c3 = srgb_to_lin(s3);
+    float3 c4 = srgb_to_lin(s4);
+    float3 c5 = srgb_to_lin(s5);
+    float3 c6 = srgb_to_lin(s6);
+    float3 c7 = srgb_to_lin(s7);
 
-    float fg_l = rgb_luma(color);
-    float tint_w = (1.0 - smoothstep(0.55, 0.98, fg_l) * 0.55) * (0.55 * strength);
-    color *= lerp(float3(1.0, 1.0, 1.0), local_tint, tint_w);
-    color *= lerp(1.0, side_gain, 0.65 * strength);
+    // True per-pixel 3D spatial light transport: each probe radiates from its exact
+    // room position (p0..p7) with inverse-square distance falloff and directional
+    // light-side vs shadow-side shading.
+    float3 side_diff = float3(0.0, 0.0, 0.0);
+    float3 rim_env = float3(0.0, 0.0, 0.0);
+    float dom_l = 0.0;
+    float2 dom_xy = float2(0.0, 0.0);
+    float4 sw;
+    float eff_l;
 
-    // 3. Subtle shadow black-floor match so dark clothes sit inside room blacks
-    float3 toe = bg_min * (0.45 * strength);
-    color += toe * (1.0 - smoothstep(0.0, 0.22, fg_l));
+    sw = eval_spatial_weights(uv, N, p0, 1.00); side_diff += c0 * sw.x; rim_env += c0 * sw.y; eff_l = rgb_luma(c0) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p1, 1.00); side_diff += c1 * sw.x; rim_env += c1 * sw.y; eff_l = rgb_luma(c1) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p2, 1.00); side_diff += c2 * sw.x; rim_env += c2 * sw.y; eff_l = rgb_luma(c2) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p3, 1.00); side_diff += c3 * sw.x; rim_env += c3 * sw.y; eff_l = rgb_luma(c3) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p4, 1.00); side_diff += c4 * sw.x; rim_env += c4 * sw.y; eff_l = rgb_luma(c4) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p5, 1.00); side_diff += c5 * sw.x; rim_env += c5 * sw.y; eff_l = rgb_luma(c5) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p6, 0.85); side_diff += c6 * sw.x; rim_env += c6 * sw.y; eff_l = rgb_luma(c6) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
+    sw = eval_spatial_weights(uv, N, p7, 0.40); side_diff += c7 * sw.x; rim_env += c7 * sw.y; eff_l = rgb_luma(c7) * (sw.x + sw.y); if (eff_l > dom_l) { dom_l = eff_l; dom_xy = sw.zw; }
 
-    // 4. Strict bright-only optical light wrap (ONLY blooms where local
-    // background behind the edge is genuinely bright; zero halo over dark areas)
-    float2 d1 = matte_texel * 6.0;
-    float2 d2 = matte_texel * 12.0;
+    float shadow_vis = 1.0;
+    if (use_3d_normals > 0.5 && dom_l > 0.03)
+        shadow_vis = trace_3d_shadow(uv, depth_here, dom_xy);
+
+    float3 bg_avg_lin = (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7) * 0.125;
+    float bg_l_lin = max(rgb_luma(bg_avg_lin), 0.008);
+
+    // 1. Subtle low-chroma indirect room ambient fill so the side of your face facing
+    //    AWAY from a nearby bright lamp actually drops into a real, deep shadow!
+    float3 front_env = lerp(float3(bg_l_lin, bg_l_lin, bg_l_lin), bg_avg_lin, 0.25);
+    float3 front_bounce = front_env * (0.18 * saturate(N.z * 0.45 + 0.55));
+
+    // 2. Spatially attenuated directional diffuse (70% chroma preserves rich warm/cool split)
+    float side_l = rgb_luma(side_diff);
+    side_diff = lerp(float3(side_l, side_l, side_l), side_diff, 0.70) * (0.85 * shadow_vis);
+
+    // 3. Strictly directional Fresnel back-rim on grazing 3D edges facing the light
+    float fresnel = pow(saturate(1.0 - N.z), 2.8);
+    rim_env *= 0.24;
+
+    // 4. Local direct occlusion backlight: use 80% bg_smooth + 20% live bg_image ONLY for
+    //    subtle hair/silhouette edge translucency (never strobing the front of your face!)
+    float3 bg_local_smooth = srgb_to_lin(sample_bg_smooth_blur(uv));
+    float3 bg_local_live = srgb_to_lin(bg_image.Sample(linear_clamp, uv).rgb);
+    float3 bg_local_lin = lerp(bg_local_smooth, bg_local_live, 0.20);
+    float local_bright_smooth = smoothstep(0.12, 0.65, rgb_luma(bg_local_smooth));
+    float local_bright_edge = smoothstep(0.10, 0.60, rgb_luma(bg_local_lin));
+    // Silhouette darkening on front-facing center when directly blocking a bright light
+    float backlit_shade = 1.0 - local_bright_smooth * saturate(N.z) * (0.34 * strength);
+
+    // Gentle, rock-steady room exposure match + hue-preserving highlight compression
+    float target_exp = clamp(pow(bg_l_lin / 0.09, 0.18), 0.72, 1.12);
+    float3 total_irrad = front_bounce + side_diff;
+    float irrad_ref = max(rgb_luma(front_env * 0.62), 0.008);
+
+    // SH de-lighting cancels part of your real studio/monitor directional key light
+    // so the shadow side away from the virtual lamp actually gets dark!
+    float delight = 1.0;
+    if (use_3d_normals > 0.5) {
+        float s_orig = clamp(dot(orig_light_sh, float4(1.0, N.x, N.y, N.z)), 0.55, 1.65);
+        delight = pow(s_orig, -0.50 * strength);
+    }
+
+    float3 L_raw = (total_irrad / irrad_ref) * (target_exp * ao * backlit_shade);
+    float L_raw_l = max(rgb_luma(L_raw), 0.0001);
+    float L_comp_l = (L_raw_l / (1.0 + L_raw_l * 0.42)) * 1.42;
+    float3 L_target = max(L_raw * (L_comp_l / L_raw_l), float3(0.06, 0.06, 0.06));
+
+    // Perceptual exponential blend (pow instead of linear lerp!) so shadows can actually
+    // deepen naturally at scene_match = 0.50 instead of being floored at 73% sRGB brightness!
+    float p_str = strength * 1.25;
+    float3 L_applied = pow(L_target, float3(p_str, p_str, p_str));
+    float3 lit_diffuse = fg_lin * delight * L_applied;
+
+    // Grazing Fresnel back-rim sheen on 3D edges facing bright background lights
+    float rim_bright = smoothstep(0.06, 0.45, rgb_luma(rim_env));
+    float3 lit_rim = rim_env * (fresnel * rim_bright * 0.12 * strength * ao * shadow_vis);
+
+    // Bright-only optical light wrap + translucent hair/edge backlighting
+    float2 d_in = matte_texel * 6.0;
+    float2 d_out = matte_texel * 12.0;
     float inner_alpha =
-        (matte.Sample(linear_clamp, uv + float2( d1.x,  0.0)).r +
-         matte.Sample(linear_clamp, uv + float2(-d1.x,  0.0)).r +
-         matte.Sample(linear_clamp, uv + float2( 0.0,  d1.y)).r +
-         matte.Sample(linear_clamp, uv + float2( 0.0, -d1.y)).r +
-         matte.Sample(linear_clamp, uv + float2( d1.x,  d1.y)).r +
-         matte.Sample(linear_clamp, uv + float2(-d1.x,  d1.y)).r +
-         matte.Sample(linear_clamp, uv + float2( d1.x, -d1.y)).r +
-         matte.Sample(linear_clamp, uv + float2(-d1.x, -d1.y)).r +
-         (matte.Sample(linear_clamp, uv + float2( d2.x,  0.0)).r +
-          matte.Sample(linear_clamp, uv + float2(-d2.x,  0.0)).r +
-          matte.Sample(linear_clamp, uv + float2( 0.0,  d2.y)).r +
-          matte.Sample(linear_clamp, uv + float2( 0.0, -d2.y)).r) * 0.5) * 0.1;
+        (sample_matte_alpha(uv + float2( d_in.x,  d_in.y)) +
+         sample_matte_alpha(uv + float2(-d_in.x,  d_in.y)) +
+         sample_matte_alpha(uv + float2( d_in.x, -d_in.y)) +
+         sample_matte_alpha(uv + float2(-d_in.x, -d_in.y)) +
+         (sample_matte_alpha(uv + float2( d_out.x,  0.0)) +
+          sample_matte_alpha(uv + float2(-d_out.x,  0.0)) +
+          sample_matte_alpha(uv + float2( 0.0,  d_out.y)) +
+          sample_matte_alpha(uv + float2( 0.0, -d_out.y))) * 0.5) * 0.16667;
 
     float edge_band = saturate((matte_alpha - inner_alpha) * 2.2);
-    float3 bg_soft = sample_bg_blur(uv);
-    float bg_bright = smoothstep(0.28, 0.85, rgb_luma(bg_soft));
-    float3 wrap = bg_soft * (edge_band * bg_bright * (0.55 * strength));
-    color += (1.0 - color) * wrap;
+    float hair_translucency = (1.0 - smoothstep(0.35, 0.92, matte_alpha)) * matte_alpha;
+    float wrap_mask = max(edge_band, hair_translucency * 0.75);
+    float3 wrap_lin = bg_local_lin * (wrap_mask * local_bright_edge * 0.22 * strength);
 
-    return saturate(color);
+    float3 out_srgb = lin_to_srgb(lit_diffuse + lit_rim + wrap_lin);
+
+    // Post-PBR adaptive contrast match anchored strictly at 0.0 (never lifts blacks!)
+    // using bg_smooth so contrast stays 100% steady across animated backgrounds.
+    if (has_tone_stats) {
+        float fg_span = max(fg_tone_stats.w - fg_black_l, 0.22);
+        float bg_span = max(bg_max_l - bg_min_l, 0.22);
+        float span_ratio = clamp(bg_span / fg_span, 0.96, 1.22);
+        float c_str = saturate(strength * 1.2);
+        float gain = 1.0 + (span_ratio - 1.0) * (0.40 * c_str);
+        float3 stretched = out_srgb * gain;
+
+        // Filmic soft-shoulder rolloff above 0.78 so bright skin highlights never clip
+        float3 knee = float3(0.78, 0.78, 0.78);
+        float3 over = max(stretched - knee, float3(0.0, 0.0, 0.0));
+        float3 rolled = knee + float3(0.22, 0.22, 0.22) * (over / (over + float3(0.22, 0.22, 0.22)));
+        out_srgb = lerp(saturate(stretched), rolled, step(knee, stretched));
+
+        // Gentle clarity S-curve only when background has noticeably wider contrast
+        float s_amt = clamp((bg_span - fg_span) * 0.55, 0.0, 0.12) * c_str;
+        float3 s_curve = out_srgb * out_srgb * (float3(3.0, 3.0, 3.0) - 2.0 * out_srgb);
+        out_srgb = lerp(out_srgb, s_curve, s_amt);
+    }
+
+    return out_srgb;
+}
+
+float4 PSSmoothBg(VertOut v) : TARGET
+{
+    float3 cur = image.Sample(linear_clamp, v.uv).rgb;
+    float3 prev = bg_image.Sample(linear_clamp, v.uv).rgb;
+    return float4(lerp(prev, cur, bg_smooth_alpha), 1.0);
+}
+
+// Passively learns unobstructed studio background pixels (RGB = wall color, A = confidence)
+// whenever a pixel is strictly >= 16px outside the foreground matte, and gently diffuses
+// observed wall color inward behind covered pixels so PSDraw only needs 1 single texture tap!
+// Confidence convention: A in [0.50, 1.00] = directly observed wall; A in (0.05, 0.48] = diffused.
+float4 PSUpdatePlate(VertOut v) : TARGET
+{
+    float3 cam = image.Sample(linear_clamp, v.uv).rgb;
+    float4 prev = plate_has_prev > 0.5 ? bg_plate.Sample(linear_clamp, v.uv) : float4(0.0, 0.0, 0.0, 0.0);
+
+    float2 r1 = matte_texel * 5.33;
+    float2 r2 = matte_texel * 10.67;
+    float2 rd = matte_texel * 8.0;
+
+    float max_fg = sample_matte_alpha(v.uv);
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( r1.x,  0.0)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2(-r1.x,  0.0)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( 0.0,  r1.y)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( 0.0, -r1.y)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( r2.x,  0.0)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2(-r2.x,  0.0)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( 0.0,  r2.y)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( 0.0, -r2.y)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( rd.x,  rd.y)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2(-rd.x,  rd.y)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( rd.x, -rd.y)));
+    max_fg = max(max_fg, sample_matte_alpha(v.uv + float2(-rd.x, -rd.y)));
+
+    if (max_fg < 0.015) {
+        if (prev.a < 0.50)
+            return float4(cam, 0.75);
+        return float4(lerp(prev.rgb, cam, 0.12), min(prev.a + 0.12, 1.0));
+    }
+
+    // Directly observed wall pixel behind the person: hold rock-steady (very slow decay).
+    if (prev.a >= 0.50)
+        return float4(prev.rgb, max(prev.a - 0.0004, 0.50));
+
+    // Never directly observed yet: diffuse nearest observed wall inward (4-tap pull, 12px/step).
+    if (plate_has_prev > 0.5) {
+        float2 step_uv = float2(4.0 / 640.0, 4.0 / 360.0);
+        float4 n0 = bg_plate.Sample(linear_clamp, v.uv + float2( step_uv.x,  0.0));
+        float4 n1 = bg_plate.Sample(linear_clamp, v.uv + float2(-step_uv.x,  0.0));
+        float4 n2 = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0,  step_uv.y));
+        float4 n3 = bg_plate.Sample(linear_clamp, v.uv + float2( 0.0, -step_uv.y));
+        float w0 = n0.a > 0.05 ? (n0.a * n0.a) : 0.0;
+        float w1 = n1.a > 0.05 ? (n1.a * n1.a) : 0.0;
+        float w2 = n2.a > 0.05 ? (n2.a * n2.a) : 0.0;
+        float w3 = n3.a > 0.05 ? (n3.a * n3.a) : 0.0;
+        float wsum = w0 + w1 + w2 + w3;
+        if (wsum > 0.0001) {
+            float3 avg_rgb = (n0.rgb * w0 + n1.rgb * w1 + n2.rgb * w2 + n3.rgb * w3) / wsum;
+            float max_a = max(max(n0.a, n1.a), max(n2.a, n3.a));
+            return float4(avg_rgb, min(max_a * 0.92, 0.48));
+        }
+    }
+
+    return prev;
+}
+
+// Casts a soft, physically-oriented shadow of the subject onto the background wall behind them,
+// pointing away from the dominant bright light in bg_smooth, using OBS's alpha blend channel
+// (Porter-Duff foreground OVER cast shadow OVER live background).
+float compute_cast_wall_shadow(float2 uv)
+{
+    float2 p0 = float2(0.18, 0.22);
+    float2 p1 = float2(0.24, 0.42);
+    float2 p2 = float2(0.20, 0.76);
+    float2 p3 = float2(0.82, 0.22);
+    float2 p4 = float2(0.78, 0.46);
+    float2 p5 = float2(0.80, 0.76);
+    float2 p6 = float2(0.50, 0.14);
+    float2 p7 = float2(0.50, 0.85);
+
+    float l0 = rgb_luma(bg_smooth.Sample(linear_clamp, p0).rgb);
+    float l1 = rgb_luma(bg_smooth.Sample(linear_clamp, p1).rgb);
+    float l2 = rgb_luma(bg_smooth.Sample(linear_clamp, p2).rgb);
+    float l3 = rgb_luma(bg_smooth.Sample(linear_clamp, p3).rgb);
+    float l4 = rgb_luma(bg_smooth.Sample(linear_clamp, p4).rgb);
+    float l5 = rgb_luma(bg_smooth.Sample(linear_clamp, p5).rgb);
+    float l6 = rgb_luma(bg_smooth.Sample(linear_clamp, p6).rgb);
+    float l7 = rgb_luma(bg_smooth.Sample(linear_clamp, p7).rgb);
+
+    float avg_l = (l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7) * 0.125;
+    float dom_l = l0;
+    float2 dom_uv = p0;
+    if (l1 > dom_l) { dom_l = l1; dom_uv = p1; }
+    if (l2 > dom_l) { dom_l = l2; dom_uv = p2; }
+    if (l3 > dom_l) { dom_l = l3; dom_uv = p3; }
+    if (l4 > dom_l) { dom_l = l4; dom_uv = p4; }
+    if (l5 > dom_l) { dom_l = l5; dom_uv = p5; }
+    if (l6 > dom_l) { dom_l = l6; dom_uv = p6; }
+    if (l7 > dom_l) { dom_l = l7; dom_uv = p7; }
+
+    // Only cast a noticeable wall shadow when a directional light clearly dominates the room
+    float light_contrast = saturate((dom_l / max(avg_l, 0.04) - 1.35) / 2.2);
+    if (light_contrast <= 0.005)
+        return 0.0;
+
+    // Never cast a shadow onto a glowing lamp or bright outdoor sky/window!
+    float bg_l_here = rgb_luma(bg_smooth.Sample(linear_clamp, uv).rgb);
+    float2 delta = float2((dom_uv.x - uv.x) * 1.777, dom_uv.y - uv.y);
+    float d = length(delta);
+    float surf_mask = (1.0 - smoothstep(0.28, 0.50, bg_l_here)) * smoothstep(0.08, 0.22, d) *
+                      (1.0 - smoothstep(0.95, 1.55, d));
+    if (surf_mask <= 0.005)
+        return 0.0;
+
+    float2 dir = d > 0.0001 ? (delta / d) : float2(0.0, 0.0);
+    // Step toward the dominant light (~6.8% screen width away from light, slight downward drop)
+    float2 sh_uv = uv + float2(dir.x * 0.068, dir.y * 0.068 - 0.014);
+
+    // 2-ring silky area-light penumbra (13 taps in UV space)
+    float2 r1 = float2(0.011, 0.019);
+    float2 r2 = float2(0.023, 0.040);
+    float2 r2d = r2 * 0.707;
+
+    float sh = sample_matte_alpha(sh_uv) * 0.16;
+    sh += (sample_matte_alpha(sh_uv + float2( r1.x,  0.0)) +
+           sample_matte_alpha(sh_uv + float2(-r1.x,  0.0)) +
+           sample_matte_alpha(sh_uv + float2( 0.0,  r1.y)) +
+           sample_matte_alpha(sh_uv + float2( 0.0, -r1.y))) * 0.10;
+    if (sh > 0.008) {
+        sh += (sample_matte_alpha(sh_uv + float2( r2.x,  0.0)) +
+               sample_matte_alpha(sh_uv + float2(-r2.x,  0.0)) +
+               sample_matte_alpha(sh_uv + float2( 0.0,  r2.y)) +
+               sample_matte_alpha(sh_uv + float2( 0.0, -r2.y)) +
+               sample_matte_alpha(sh_uv + float2( r2d.x,  r2d.y)) +
+               sample_matte_alpha(sh_uv + float2(-r2d.x,  r2d.y)) +
+               sample_matte_alpha(sh_uv + float2( r2d.x, -r2d.y)) +
+               sample_matte_alpha(sh_uv + float2(-r2d.x, -r2d.y))) * 0.055;
+    }
+
+    return sh * surf_mask * light_contrast * min(scene_match * 0.72, 0.42);
 }
 
 float4 PSDraw(VertOut v) : TARGET
@@ -157,54 +505,145 @@ float4 PSDraw(VertOut v) : TARGET
         return color;
 
     if (use_model_matte > 0.5) {
-        float matte_alpha = matte.Sample(linear_clamp, v.uv).r;
-        if (debug_view > 0.5)
-            return float4(matte_alpha, matte_alpha, matte_alpha, 1.0);
+        float4 matte_sample = matte.Sample(linear_clamp, v.uv);
+        float matte_alpha = matte_is_rgba > 0.5 ? matte_sample.a : matte_sample.r;
 
-        if (edge_softness > 0.001) {
+        if (edge_softness > 0.001 && matte_alpha > 0.004 && matte_alpha < 0.996) {
             float softened = matte_alpha;
-            softened += matte.Sample(linear_clamp, v.uv + float2(matte_texel.x, 0.0)).r;
-            softened += matte.Sample(linear_clamp, v.uv - float2(matte_texel.x, 0.0)).r;
-            softened += matte.Sample(linear_clamp, v.uv + float2(0.0, matte_texel.y)).r;
-            softened += matte.Sample(linear_clamp, v.uv - float2(0.0, matte_texel.y)).r;
+            softened += sample_matte_alpha(v.uv + float2(matte_texel.x, 0.0));
+            softened += sample_matte_alpha(v.uv - float2(matte_texel.x, 0.0));
+            softened += sample_matte_alpha(v.uv + float2(0.0, matte_texel.y));
+            softened += sample_matte_alpha(v.uv - float2(0.0, matte_texel.y));
             softened *= 0.2;
-            matte_alpha = lerp(matte_alpha, softened, edge_softness);
+            // Inward-only edge feather: never dilates alpha outward into white background wall!
+            matte_alpha = min(matte_alpha, lerp(matte_alpha, softened, edge_softness));
         }
 
-        // Pull pure interior foreground color into semi-transparent edge pixels
-        // on the GPU so background highlights/shadows do not bleed into fringes.
-        if (matte_alpha > 0.01 && matte_alpha < 0.85) {
-            float2 step_uv = matte_texel * 2.0;
-            float2 uv_r = v.uv + float2(step_uv.x, 0.0);
-            float2 uv_l = v.uv - float2(step_uv.x, 0.0);
-            float2 uv_d = v.uv + float2(0.0, step_uv.y);
-            float2 uv_u = v.uv - float2(0.0, step_uv.y);
+        // Fast 1-tap wall-plate lookup + early-out: ONLY run edge/hair solver on semi-transparent
+        // silhouette pixels (matte_alpha < 0.965), keeping solid skin, glasses, and collars 100% untouched!
+        float3 B = color.rgb;
+        float b_conf = 0.0;
+        float same_chroma_as_wall = 0.0;
+        float dist_bg = 1.0;
+        bool run_edge_solver = (matte_alpha > 0.004 && matte_alpha < 0.965);
 
-            float ar = matte.Sample(linear_clamp, uv_r).r;
-            float al = matte.Sample(linear_clamp, uv_l).r;
-            float ad = matte.Sample(linear_clamp, uv_d).r;
-            float au = matte.Sample(linear_clamp, uv_u).r;
-
-            float wr = ar * ar * ar;
-            float wl = al * al * al;
-            float wd = ad * ad * ad;
-            float wu = au * au * au;
-            float w_sum = wr + wl + wd + wu;
-
-            if (w_sum > 0.05) {
-                float3 interior = (image.Sample(linear_clamp, uv_r).rgb * wr +
-                                   image.Sample(linear_clamp, uv_l).rgb * wl +
-                                   image.Sample(linear_clamp, uv_d).rgb * wd +
-                                   image.Sample(linear_clamp, uv_u).rgb * wu) / w_sum;
-                float edge_blend = smoothstep(0.05, 0.85, matte_alpha);
-                color.rgb = lerp(interior, color.rgb, edge_blend);
+        if (run_edge_solver && use_bg_plate > 0.5) {
+            float4 p0 = bg_plate.Sample(linear_clamp, v.uv);
+            b_conf = smoothstep(0.10, 0.35, p0.a);
+            if (b_conf > 0.01) {
+                B = p0.rgb;
+                float cam_l = rgb_luma(color.rgb);
+                float bg_l = rgb_luma(B);
+                float3 cam_chroma = color.rgb - float3(cam_l, cam_l, cam_l);
+                float3 bg_chroma = B - float3(bg_l, bg_l, bg_l);
+                same_chroma_as_wall = 1.0 - smoothstep(0.032, 0.072, length(cam_chroma - bg_chroma));
+                dist_bg = length(color.rgb - B);
             }
         }
 
-        if (use_bg_relight > 0.5 && scene_match > 0.001 && matte_alpha > 0.005)
-            color.rgb = apply_scene_match(color.rgb, matte_alpha, v.uv);
+        // Fast 12-tap Native-1080p Closed-Form Hair & Fringe Physics Solver:
+        // Runs ONLY on semi-transparent fringes and bright wall-chroma pixels trapped in hair!
+        if (run_edge_solver) {
+            float2 r1 = matte_texel * 4.0;
+            float2 r2 = matte_texel * 12.0;
+            float2 r3 = matte_texel * 29.3;
 
-        color.a *= matte_alpha;
+            float3 acc_rgb = float3(0.0, 0.0, 0.0);
+            float acc_w = 0.0;
+            float3 acc_rgb_clean = float3(0.0, 0.0, 0.0);
+            float acc_w_clean = 0.0;
+            float min_a_edge = matte_alpha;
+            float2 uv_n;
+            float an, wa, wa2, ln, wn, nw, wnc;
+            float3 cn;
+
+            uv_n = v.uv + float2( r1.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2(-r1.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( 0.0,  r1.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( 0.0, -r1.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+
+            uv_n = v.uv + float2( r2.x,  r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2(-r2.x,  r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( r2.x, -r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2(-r2.x, -r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+
+            uv_n = v.uv + float2( r3.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2(-r3.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( 0.0,  r3.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( 0.0, -r3.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+
+            float3 cam_rgb = color.rgb;
+            float3 interior_base = acc_w > 0.0001 ? (acc_rgb / acc_w) : cam_rgb;
+            float3 color_base = cam_rgb;
+            if (acc_w > 0.0001 && matte_alpha < 0.992) {
+                float conf = smoothstep(0.0, 0.04, acc_w);
+                float bright_spill = saturate((rgb_luma(cam_rgb) - rgb_luma(interior_base) - 0.02) * 7.0);
+                float blend_strong = smoothstep(0.86, 0.992, matte_alpha);
+                float blend_gentle = smoothstep(0.30, 0.92, matte_alpha);
+                float edge_blend = lerp(blend_gentle, blend_strong, bright_spill);
+                float pull = (1.0 - edge_blend) * conf;
+                color_base = lerp(cam_rgb, interior_base, pull);
+            }
+
+            if (b_conf > 0.01 && acc_w_clean > 0.0001) {
+                float3 interior = acc_rgb_clean / acc_w_clean;
+                float conf_fg = smoothstep(0.0, 0.04, acc_w_clean);
+
+                float cam_l = rgb_luma(cam_rgb);
+                float bg_l = rgb_luma(B);
+                float near_edge = 1.0 - smoothstep(0.10, 0.45, min_a_edge);
+                float3 dFB = interior - B;
+                float len2 = dot(dFB, dFB);
+                float a_phys = saturate(dot(cam_rgb - B, dFB) / max(len2, 0.0001));
+                float resid = length((cam_rgb - B) - a_phys * dFB);
+
+                float semi_trans = 1.0 - smoothstep(0.68, 0.96, matte_alpha);
+                float candidate = semi_trans * near_edge * smoothstep(0.008, 0.06, matte_alpha);
+
+                float contrast_ok = smoothstep(0.08, 0.24, len2);
+                float line_ok = 1.0 - smoothstep(0.06, 0.16, resid);
+                float phys_w = b_conf * conf_fg * contrast_ok * line_ok * candidate;
+
+                float a_phys_clean = saturate((a_phys - 0.07) / 0.86);
+                matte_alpha = lerp(matte_alpha, min(matte_alpha, a_phys_clean), phys_w);
+
+                float bg_match = (1.0 - smoothstep(0.04, 0.13, dist_bg)) * same_chroma_as_wall;
+                matte_alpha *= (1.0 - bg_match * candidate * b_conf * contrast_ok);
+
+                float3 F_unmix = saturate((cam_rgb - (1.0 - matte_alpha) * B) / max(matte_alpha, 0.24));
+                float dark_vs_bg = smoothstep(0.12, 0.30, bg_l - rgb_luma(interior));
+                float cap_extra = (1.0 - dark_vs_bg) + 0.04;
+                F_unmix = min(F_unmix, interior + float3(cap_extra, cap_extra, cap_extra));
+
+                float a_conf = smoothstep(0.20, 0.58, matte_alpha);
+                float3 F_est = lerp(interior, F_unmix, a_conf);
+                float color_fix_w = max(1.0 - smoothstep(0.84, 0.97, matte_alpha),
+                                        phys_w * (1.0 - smoothstep(0.70, 0.94, a_phys_clean))) * b_conf * near_edge;
+                color.rgb = lerp(color_base, F_est, color_fix_w);
+            } else {
+                color.rgb = color_base;
+            }
+        }
+
+        if (debug_view > 0.5)
+            return float4(matte_alpha, matte_alpha, matte_alpha, 1.0);
+
+        if (use_bg_relight > 0.5 && scene_match > 0.001 && matte_alpha > 0.005)
+            color.rgb = apply_scene_match_pbr(color.rgb, matte_alpha, v.uv);
+
+        float final_alpha = color.a * matte_alpha;
+
+        // Cast live soft 3D shadow onto the background wall behind the subject (Porter-Duff fg OVER shadow)
+        if (use_bg_relight > 0.5 && scene_match > 0.001 && final_alpha < 0.995) {
+            float sh_a = compute_cast_wall_shadow(v.uv);
+            if (sh_a > 0.002) {
+                float out_a = final_alpha + sh_a * (1.0 - final_alpha);
+                color.rgb = out_a > 0.0001 ? (color.rgb * (final_alpha / out_a)) : float3(0.0, 0.0, 0.0);
+                final_alpha = out_a;
+            }
+        }
+
+        color.a = final_alpha;
     } else if (test_matte_strength > 0.001) {
         float2 centered = (v.uv - float2(0.5, 0.5)) / float2(0.34, 0.46);
         float distance_from_person = dot(centered, centered);
@@ -221,5 +660,23 @@ technique Draw
     {
         vertex_shader = VSDefault(v);
         pixel_shader  = PSDraw(v);
+    }
+}
+
+technique SmoothBg
+{
+    pass
+    {
+        vertex_shader = VSDefault(v);
+        pixel_shader  = PSSmoothBg(v);
+    }
+}
+
+technique UpdatePlate
+{
+    pass
+    {
+        vertex_shader = VSDefault(v);
+        pixel_shader  = PSUpdatePlate(v);
     }
 }

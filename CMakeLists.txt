@@ -20,6 +20,7 @@ pkg_check_modules(LIBOBS REQUIRED libobs)
 find_library(ONNXRUNTIME_LIBRARY REQUIRED NAMES onnxruntime)
 
 add_library(frackground MODULE
+  src/depth_worker.cpp
   src/fp16_convert.cpp
   src/inference_worker.cpp
   src/model_adapter.cpp
@@ -55,6 +56,11 @@ install(FILES models/rvm_mobilenetv3_fp16.onnx
 )
 
 install(FILES models/rvm_resnet50_fp16.onnx
+  OPTIONAL
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
+)
+
+install(FILES models/dav2_small_fp16.onnx
   OPTIONAL
   DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
 )

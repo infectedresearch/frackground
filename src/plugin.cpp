@@ -6,13 +6,17 @@
 #include <obs-module.h>
 
 #include "inference_worker.hpp"
+#include "depth_worker.hpp"
 #include "fp16_convert.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
@@ -31,29 +35,64 @@ namespace {
 constexpr const char *kFilterId = "obs_frackground_filter";
 constexpr const char *kEffectFile = "frackground.effect";
 
+struct FrameSyncEntry {
+    uint64_t submit_id = 0;
+    enum video_format format = VIDEO_FORMAT_NONE;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool flip = false;
+    std::array<std::vector<uint8_t>, 3> planes;
+    std::array<uint32_t, 3> row_bytes{0, 0, 0};
+    std::array<uint32_t, 3> row_counts{0, 0, 0};
+};
+
 struct FrackgroundFilter {
     obs_source_t *source = nullptr;
     gs_effect_t *effect = nullptr;
     gs_texrender_t *source_render = nullptr;
     gs_texrender_t *bg_render = nullptr;
+    gs_texrender_t *bg_smooth[2] = {nullptr, nullptr};
+    gs_texrender_t *bg_plate[2] = {nullptr, nullptr};
     obs_weak_source_t *bg_weak_source = nullptr;
     gs_stagesurf_t *stage_surfaces[2] = {nullptr, nullptr};
     gs_texture_t *matte_texture = nullptr;
+    gs_texture_t *normal_ao_texture = nullptr;
     std::unique_ptr<InferenceWorker> inference_worker;
+    std::unique_ptr<DepthWorker> depth_worker;
     std::string model_path;
+    std::string depth_model_path;
     ModelRuntimeConfig model_config;
     std::vector<uint8_t> matte_upload;
+    std::vector<uint8_t> normal_ao_upload;
+    static constexpr size_t kFramePoolSize = 4;
+    std::array<FrameSyncEntry, kFramePoolSize> frame_pool;
+    size_t frame_ring_head = 0;
+    size_t frame_ring_count = 0;
+    std::atomic<uint64_t> displayed_submit_id{0};
+    std::array<float, 4> orig_light_sh{1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> fg_tone_stats{0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t matte_width = 0;
     uint32_t matte_height = 0;
+    uint32_t normal_ao_width = 0;
+    uint32_t normal_ao_height = 0;
     bool matte_is_rgba = false;
     uint32_t stage_width = 0;
     uint32_t stage_height = 0;
     uint64_t last_uploaded_matte_sequence = 0;
+    uint64_t last_uploaded_depth_sequence = 0;
     int stage_index = 0;
+    int bg_smooth_idx = 0;
+    int bg_plate_idx = 0;
+    int bg_plate_warmup = 0;
+    int bg_plate_tick = 0;
     int raw_frame_grace = 0;
     int bg_resolve_cooldown = 0;
     bool stage_valid[2] = {false, false};
+    bool bg_smooth_valid = false;
+    bool bg_plate_valid = false;
     bool rendering_bg = false;
+    bool logged_disabled_skip = false;
+    float last_tick_seconds = 1.0f / 60.0f;
     float test_matte_strength = 0.0f;
     float foreground_protection = 0.75f;
     float edge_softness = 0.08f;
@@ -465,6 +504,12 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->logged_filter_video_ready = false;
     filter->logged_submit_dropped = false;
     filter->last_uploaded_matte_sequence = 0;
+    filter->bg_plate_valid = false;
+    filter->bg_plate_warmup = 0;
+    filter->bg_plate_tick = 0;
+    filter->frame_ring_head = 0;
+    filter->frame_ring_count = 0;
+    filter->displayed_submit_id.store(0, std::memory_order_release);
     filter->matte_upload_log_count = 0;
     filter->submit_log_count = 0;
     filter->filter_video_log_count = 0;
@@ -472,10 +517,42 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->edge_softness = std::clamp(filter->edge_softness, 0.0f, 1.0f);
     filter->temporal_smoothing = std::clamp(filter->temporal_smoothing, 0.0f, 1.0f);
 
+    const bool filter_enabled = !filter->source || obs_source_enabled(filter->source);
+    if (!filter_enabled) {
+        if (!filter->logged_disabled_skip) {
+            blog(LOG_INFO, "[frackground] Filter disabled; skipping CUDA model load");
+            filter->logged_disabled_skip = true;
+        }
+        if (filter->inference_worker)
+            filter->inference_worker->configure({}, filter->prefer_cuda, filter->model_config);
+        if (filter->depth_worker)
+            filter->depth_worker->configure({}, false);
+        publish_runtime_status(filter);
+        return;
+    }
+    filter->logged_disabled_skip = false;
+
     if (filter->inference_worker)
         filter->inference_worker->configure(filter->model_path, filter->prefer_cuda, filter->model_config);
 
+    filter->depth_model_path = module_file_string("dav2_small_fp16.onnx");
+    if (filter->depth_worker) {
+        const bool depth_enabled = !dog_mode && filter->scene_match > 0.001f && !filter->depth_model_path.empty() &&
+                                   filter->inference_worker && filter->inference_worker->cuda_available();
+        filter->depth_worker->configure(filter->depth_model_path, depth_enabled);
+    }
+
     publish_runtime_status(filter);
+}
+
+static void filter_enable_callback(void *data, calldata_t *)
+{
+    auto *filter = static_cast<FrackgroundFilter *>(data);
+    if (!filter || !filter->source)
+        return;
+    obs_data_t *settings = obs_source_get_settings(filter->source);
+    filter_update(filter, settings);
+    obs_data_release(settings);
 }
 
 static bool frame_format_supported(enum video_format format)
@@ -733,6 +810,150 @@ static std::vector<float> convert_frame_to_rgb_chw(const obs_source_frame *frame
     return rgb;
 }
 
+static void convert_frame_to_rgb_u8(const obs_source_frame *frame, int out_w, int out_h, std::vector<uint8_t> &out)
+{
+    out.resize(static_cast<size_t>(3 * out_w * out_h));
+    const float scale_x = static_cast<float>(frame->width) / static_cast<float>(out_w);
+    const float scale_y = static_cast<float>(frame->height) / static_cast<float>(out_h);
+    const int max_x = static_cast<int>(frame->width) - 1;
+    const int max_y = static_cast<int>(frame->height) - 1;
+
+    if (frame->format == VIDEO_FORMAT_NV12) {
+        const uint8_t *y_plane = frame->data[0];
+        const uint8_t *uv_plane = frame->data[1];
+        const size_t y_ls = frame->linesize[0];
+        const size_t uv_ls = frame->linesize[1];
+        const bool full = frame->full_range;
+        constexpr float inv255 = 1.0f / 255.0f;
+        const float uv_scale = full ? inv255 : (1.0f / 224.0f);
+        for (int y = 0; y < out_h; ++y) {
+            int sy = std::min(static_cast<int>((static_cast<float>(y) + 0.5f) * scale_y), max_y);
+            if (frame->flip)
+                sy = max_y - sy;
+            const uint8_t *y_row = y_plane + static_cast<size_t>(sy) * y_ls;
+            const uint8_t *uv_row = uv_plane + static_cast<size_t>(sy >> 1) * uv_ls;
+            uint8_t *dst = out.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) * 3;
+            for (int x = 0; x < out_w; ++x) {
+                const int sx = std::min(static_cast<int>((static_cast<float>(x) + 0.5f) * scale_x), max_x);
+                const float yv = full ? (static_cast<float>(y_row[sx]) * inv255)
+                                      : std::max(0.0f, (static_cast<float>(y_row[sx]) - 16.0f) / 219.0f);
+                const size_t uv_x = static_cast<size_t>(sx & ~1);
+                const float u = (static_cast<float>(uv_row[uv_x]) - 128.0f) * uv_scale;
+                const float v = (static_cast<float>(uv_row[uv_x + 1]) - 128.0f) * uv_scale;
+                const float r = std::clamp(yv + 1.5748f * v, 0.0f, 1.0f);
+                const float g = std::clamp(yv - 0.1873f * u - 0.4681f * v, 0.0f, 1.0f);
+                const float b = std::clamp(yv + 1.8556f * u, 0.0f, 1.0f);
+                dst[static_cast<size_t>(x) * 3 + 0] = static_cast<uint8_t>(r * 255.0f + 0.5f);
+                dst[static_cast<size_t>(x) * 3 + 1] = static_cast<uint8_t>(g * 255.0f + 0.5f);
+                dst[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>(b * 255.0f + 0.5f);
+            }
+        }
+        return;
+    }
+
+    for (int y = 0; y < out_h; ++y) {
+        int sy = std::min(static_cast<int>((static_cast<float>(y) + 0.5f) * scale_y), max_y);
+        if (frame->flip)
+            sy = max_y - sy;
+        uint8_t *dst = out.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) * 3;
+        for (int x = 0; x < out_w; ++x) {
+            const int sx = std::min(static_cast<int>((static_cast<float>(x) + 0.5f) * scale_x), max_x);
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            sample_frame_rgb(frame, sx, sy, r, g, b);
+            dst[static_cast<size_t>(x) * 3 + 0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+            dst[static_cast<size_t>(x) * 3 + 1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+            dst[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+        }
+    }
+}
+
+static bool describe_frame_planes(enum video_format format, uint32_t w, uint32_t h,
+                                  std::array<uint32_t, 3> &row_bytes, std::array<uint32_t, 3> &row_counts)
+{
+    row_bytes = {0, 0, 0};
+    row_counts = {0, 0, 0};
+    switch (format) {
+    case VIDEO_FORMAT_NV12:
+        row_bytes = {w, w, 0};
+        row_counts = {h, (h + 1) / 2, 0};
+        return true;
+    case VIDEO_FORMAT_I420:
+    case VIDEO_FORMAT_I40A:
+        row_bytes = {w, (w + 1) / 2, (w + 1) / 2};
+        row_counts = {h, (h + 1) / 2, (h + 1) / 2};
+        return true;
+    case VIDEO_FORMAT_I422:
+        row_bytes = {w, (w + 1) / 2, (w + 1) / 2};
+        row_counts = {h, h, h};
+        return true;
+    case VIDEO_FORMAT_YUY2:
+    case VIDEO_FORMAT_UYVY:
+    case VIDEO_FORMAT_YVYU:
+        row_bytes = {w * 2, 0, 0};
+        row_counts = {h, 0, 0};
+        return true;
+    case VIDEO_FORMAT_BGR3:
+        row_bytes = {w * 3, 0, 0};
+        row_counts = {h, 0, 0};
+        return true;
+    case VIDEO_FORMAT_RGBA:
+    case VIDEO_FORMAT_BGRA:
+    case VIDEO_FORMAT_BGRX:
+        row_bytes = {w * 4, 0, 0};
+        row_counts = {h, 0, 0};
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool capture_frame_sync_entry(const obs_source_frame *frame, uint64_t submit_id, FrameSyncEntry &entry)
+{
+    if (!describe_frame_planes(frame->format, frame->width, frame->height, entry.row_bytes, entry.row_counts))
+        return false;
+    entry.submit_id = submit_id;
+    entry.format = frame->format;
+    entry.width = frame->width;
+    entry.height = frame->height;
+    entry.flip = frame->flip;
+    for (int p = 0; p < 3; ++p) {
+        const uint32_t rb = entry.row_bytes[p];
+        const uint32_t rc = entry.row_counts[p];
+        if (rb == 0 || rc == 0) {
+            entry.planes[p].clear();
+            continue;
+        }
+        if (!frame->data[p] || frame->linesize[p] < rb)
+            return false;
+        entry.planes[p].resize(static_cast<size_t>(rb) * static_cast<size_t>(rc));
+        if (frame->linesize[p] == rb) {
+            std::memcpy(entry.planes[p].data(), frame->data[p], entry.planes[p].size());
+        } else {
+            for (uint32_t y = 0; y < rc; ++y)
+                std::memcpy(entry.planes[p].data() + static_cast<size_t>(y) * rb,
+                            frame->data[p] + static_cast<size_t>(y) * frame->linesize[p], rb);
+        }
+    }
+    return true;
+}
+
+static void write_frame_sync_entry(obs_source_frame *frame, const FrameSyncEntry &entry)
+{
+    for (int p = 0; p < 3; ++p) {
+        const uint32_t rb = entry.row_bytes[p];
+        const uint32_t rc = entry.row_counts[p];
+        if (rb == 0 || rc == 0 || !frame->data[p] || frame->linesize[p] < rb)
+            continue;
+        if (frame->linesize[p] == rb) {
+            std::memcpy(frame->data[p], entry.planes[p].data(), entry.planes[p].size());
+        } else {
+            for (uint32_t y = 0; y < rc; ++y)
+                std::memcpy(frame->data[p] + static_cast<size_t>(y) * frame->linesize[p],
+                            entry.planes[p].data() + static_cast<size_t>(y) * rb, rb);
+        }
+    }
+}
+
 static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
 {
     auto *filter = static_cast<FrackgroundFilter *>(data);
@@ -777,8 +998,11 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
         const size_t src_w = frame->width;
         const size_t src_h = frame->height;
         const size_t uv_h = (src_h + 1) / 2;
-        std::vector<uint8_t> y_plane(src_w * src_h);
-        std::vector<uint8_t> uv_plane(src_w * uv_h);
+        std::vector<uint8_t> y_plane;
+        std::vector<uint8_t> uv_plane;
+        filter->inference_worker->acquire_nv12_buffers(y_plane, uv_plane);
+        y_plane.resize(src_w * src_h);
+        uv_plane.resize(src_w * uv_h);
         if (frame->linesize[0] == src_w) {
             std::memcpy(y_plane.data(), frame->data[0], y_plane.size());
         } else {
@@ -818,6 +1042,72 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
         // across filter_video, so blocking here stalls OBS's graphics thread.
         maybe_adapt_inference_size(filter);
         filter->raw_frame_grace = 120;
+
+        // Feed compact 392x224 frame to the async 3D depth worker (~20 Hz) once
+        // the primary RVM model is warmed up, reusing pre-allocated buffers (zero mmap!).
+        if (filter->logged_first_matte && filter->depth_worker && filter->scene_match > 0.001f &&
+            filter->depth_worker->ready_for_frame()) {
+            std::vector<uint8_t> rgb_small;
+            std::vector<uint8_t> matte_copy;
+            filter->depth_worker->acquire_buffers(rgb_small, matte_copy);
+            convert_frame_to_rgb_u8(frame, DepthWorker::kDepthWidth, DepthWorker::kDepthHeight, rgb_small);
+            int mw = 0, mh = 0;
+            bool is_rgba = false;
+            if (filter->inference_worker->latest_matte_bytes(mw, mh, matte_copy, is_rgba)) {
+                filter->depth_worker->submit_rgb_u8(std::move(rgb_small), DepthWorker::kDepthWidth,
+                                                    DepthWorker::kDepthHeight, std::move(matte_copy), mw, mh);
+            } else {
+                matte_copy.clear();
+                filter->depth_worker->submit_rgb_u8(std::move(rgb_small), DepthWorker::kDepthWidth,
+                                                    DepthWorker::kDepthHeight, std::move(matte_copy), 0, 0);
+            }
+        }
+
+        // Zero-blocking, zero-allocation frame-synchronized ring buffer:
+        // reuses 4 pre-allocated frame slots (zero mmap/munmap page faults inside filter_mutex!)
+        // to pair each displayed frame with its exact completed matte.
+        if (filter->frame_ring_count > 0) {
+            const auto &front = filter->frame_pool[filter->frame_ring_head];
+            if (front.format != frame->format || front.width != frame->width || front.height != frame->height ||
+                front.flip != frame->flip) {
+                filter->frame_ring_head = 0;
+                filter->frame_ring_count = 0;
+                filter->displayed_submit_id.store(0, std::memory_order_release);
+            }
+        }
+
+        // Cap buffered sync latency to 2 frames max so transient GPU spikes never cause noticeable lag.
+        if (filter->frame_ring_count >= 2) {
+            filter->frame_ring_head = (filter->frame_ring_head + 1) % FrackgroundFilter::kFramePoolSize;
+            --filter->frame_ring_count;
+        }
+        const size_t tail_idx =
+            (filter->frame_ring_head + filter->frame_ring_count) % FrackgroundFilter::kFramePoolSize;
+        if (capture_frame_sync_entry(frame, submit_id, filter->frame_pool[tail_idx])) {
+            ++filter->frame_ring_count;
+
+            const uint64_t completed_id = filter->inference_worker->completed_submit_id();
+            int match_offset = -1;
+            for (int offset = static_cast<int>(filter->frame_ring_count) - 1; offset >= 0; --offset) {
+                const size_t idx =
+                    (filter->frame_ring_head + static_cast<size_t>(offset)) % FrackgroundFilter::kFramePoolSize;
+                if (filter->frame_pool[idx].submit_id <= completed_id) {
+                    match_offset = offset;
+                    break;
+                }
+            }
+            if (match_offset >= 0) {
+                const size_t idx =
+                    (filter->frame_ring_head + static_cast<size_t>(match_offset)) % FrackgroundFilter::kFramePoolSize;
+                const auto &matched = filter->frame_pool[idx];
+                write_frame_sync_entry(frame, matched);
+                filter->displayed_submit_id.store(matched.submit_id, std::memory_order_release);
+                const size_t pop_count = static_cast<size_t>(match_offset) + 1;
+                filter->frame_ring_head =
+                    (filter->frame_ring_head + pop_count) % FrackgroundFilter::kFramePoolSize;
+                filter->frame_ring_count -= pop_count;
+            }
+        }
     } else if (!filter->logged_submit_dropped) {
         blog(LOG_WARNING, "[frackground] Raw frame submission dropped: model_loaded=%s expected=%zu",
              filter->inference_worker->model_loaded() ? "yes" : "no",
@@ -833,14 +1123,17 @@ static void update_matte_texture(FrackgroundFilter *filter)
     if (!filter->inference_worker)
         return;
 
-    const uint64_t matte_sequence = filter->inference_worker->latest_matte_sequence();
+    const uint64_t target_submit_id = filter->displayed_submit_id.load(std::memory_order_acquire);
+    const uint64_t matte_sequence = filter->inference_worker->matte_sequence_for_submit(target_submit_id);
     if (matte_sequence == 0 || matte_sequence == filter->last_uploaded_matte_sequence)
         return;
 
+    uint64_t matched_sequence = 0;
     int matte_width = 0;
     int matte_height = 0;
     bool is_rgba = false;
-    if (!filter->inference_worker->latest_matte_bytes(matte_width, matte_height, filter->matte_upload, is_rgba)) {
+    if (!filter->inference_worker->matte_for_submit(target_submit_id, matched_sequence, matte_width, matte_height,
+                                                    filter->matte_upload, is_rgba)) {
         if (filter->inference_worker->model_loaded() && !filter->logged_no_latest_matte) {
             blog(LOG_INFO, "[frackground] No latest matte available on render thread yet");
             filter->logged_no_latest_matte = true;
@@ -888,6 +1181,39 @@ static void update_matte_texture(FrackgroundFilter *filter)
     }
 }
 
+static void update_normal_ao_texture(FrackgroundFilter *filter)
+{
+    if (!filter->depth_worker || !filter->depth_worker->active())
+        return;
+
+    const uint64_t seq = filter->depth_worker->latest_sequence();
+    if (seq == 0 || seq == filter->last_uploaded_depth_sequence)
+        return;
+
+    int w = 0, h = 0;
+    if (!filter->depth_worker->latest_normal_ao(w, h, filter->normal_ao_upload, filter->orig_light_sh,
+                                                filter->fg_tone_stats))
+        return;
+
+    if (w <= 0 || h <= 0 || filter->normal_ao_upload.size() != static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
+        return;
+
+    const uint32_t uw = static_cast<uint32_t>(w);
+    const uint32_t uh = static_cast<uint32_t>(h);
+    if (!filter->normal_ao_texture || filter->normal_ao_width != uw || filter->normal_ao_height != uh) {
+        if (filter->normal_ao_texture)
+            gs_texture_destroy(filter->normal_ao_texture);
+        const uint8_t *data = filter->normal_ao_upload.data();
+        filter->normal_ao_texture = gs_texture_create(uw, uh, GS_RGBA, 1, &data, GS_DYNAMIC);
+        filter->normal_ao_width = uw;
+        filter->normal_ao_height = uh;
+    } else {
+        gs_texture_set_image(filter->normal_ao_texture, filter->normal_ao_upload.data(), uw * 4u, false);
+    }
+
+    filter->last_uploaded_depth_sequence = seq;
+}
+
 static void reset_stage_surfaces(FrackgroundFilter *filter)
 {
     for (auto *&surface : filter->stage_surfaces) {
@@ -909,6 +1235,7 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
     auto filter = std::make_unique<FrackgroundFilter>();
     filter->source = source;
     filter->inference_worker = std::make_unique<InferenceWorker>();
+    filter->depth_worker = std::make_unique<DepthWorker>();
 
     std::ostringstream provider_list;
     const auto &providers = filter->inference_worker->providers();
@@ -925,10 +1252,14 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
          "[frackground] MIGraphX execution provider %s",
          filter->inference_worker->migraphx_available() ? "available" : "not available");
     filter->inference_worker->start();
+    filter->depth_worker->start();
 
     obs_enter_graphics();
     load_effect(filter.get());
     obs_leave_graphics();
+
+    if (signal_handler_t *sh = obs_source_get_signal_handler(source))
+        signal_handler_connect(sh, "enable", filter_enable_callback, filter.get());
 
     filter_update(filter.get(), settings);
     blog(LOG_INFO, "[frackground] Filter created");
@@ -940,6 +1271,11 @@ static void filter_destroy(void *data)
     auto *filter = static_cast<FrackgroundFilter *>(data);
     if (!filter)
         return;
+
+    if (filter->source) {
+        if (signal_handler_t *sh = obs_source_get_signal_handler(filter->source))
+            signal_handler_disconnect(sh, "enable", filter_enable_callback, filter);
+    }
 
     if (filter->bg_weak_source) {
         obs_weak_source_release(filter->bg_weak_source);
@@ -953,9 +1289,23 @@ static void filter_destroy(void *data)
         gs_texrender_destroy(filter->source_render);
     if (filter->bg_render)
         gs_texrender_destroy(filter->bg_render);
+    for (auto *&rt : filter->bg_smooth) {
+        if (rt) {
+            gs_texrender_destroy(rt);
+            rt = nullptr;
+        }
+    }
+    for (auto *&rt : filter->bg_plate) {
+        if (rt) {
+            gs_texrender_destroy(rt);
+            rt = nullptr;
+        }
+    }
     reset_stage_surfaces(filter);
     if (filter->matte_texture)
         gs_texture_destroy(filter->matte_texture);
+    if (filter->normal_ao_texture)
+        gs_texture_destroy(filter->normal_ao_texture);
     obs_leave_graphics();
 
     delete filter;
@@ -1030,13 +1380,16 @@ static bool enum_scenes_for_bg(void *param, obs_source_t *scene_src)
     return true;
 }
 
-static void filter_tick(void *data, float)
+static void filter_tick(void *data, float seconds)
 {
     auto *filter = static_cast<FrackgroundFilter *>(data);
     if (!filter || !filter->source)
         return;
 
+    filter->last_tick_seconds = std::clamp(seconds, 0.002f, 0.25f);
+
     if (filter->scene_match <= 0.001f) {
+        filter->bg_smooth_valid = false;
         if (filter->bg_weak_source) {
             obs_weak_source_release(filter->bg_weak_source);
             filter->bg_weak_source = nullptr;
@@ -1109,6 +1462,51 @@ static gs_texture_t *render_bg_for_relight(FrackgroundFilter *filter, obs_source
     }
     filter->rendering_bg = false;
 
+    // Update a 16-bit float temporal EMA of the 128x72 background (~0.85s time constant)
+    // purely on the GPU so rapid oil-lamp flicker or falling snow never strobes front lighting.
+    if (tex && filter->effect) {
+        const int next_idx = 1 - filter->bg_smooth_idx;
+        if (!filter->bg_smooth[next_idx])
+            filter->bg_smooth[next_idx] = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+        gs_texrender_t *dst = filter->bg_smooth[next_idx];
+        gs_texture_t *prev =
+            (filter->bg_smooth_valid && filter->bg_smooth[filter->bg_smooth_idx])
+                ? gs_texrender_get_texture(filter->bg_smooth[filter->bg_smooth_idx])
+                : nullptr;
+        if (dst) {
+            const float alpha =
+                prev ? std::clamp(1.0f - std::exp(-filter->last_tick_seconds / 0.85f), 0.005f, 0.25f) : 1.0f;
+            gs_texrender_reset(dst);
+            if (gs_texrender_begin(dst, kBgW, kBgH)) {
+                gs_ortho(0.0f, static_cast<float>(kBgW), 0.0f, static_cast<float>(kBgH), -100.0f, 100.0f);
+                gs_matrix_push();
+                gs_matrix_identity();
+                gs_blend_state_push();
+                gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+                gs_eparam_t *p_cur = gs_effect_get_param_by_name(filter->effect, "image");
+                gs_eparam_t *p_prev = gs_effect_get_param_by_name(filter->effect, "bg_image");
+                gs_eparam_t *p_alpha = gs_effect_get_param_by_name(filter->effect, "bg_smooth_alpha");
+                if (p_cur)
+                    gs_effect_set_texture(p_cur, tex);
+                if (p_prev)
+                    gs_effect_set_texture(p_prev, prev ? prev : tex);
+                if (p_alpha)
+                    gs_effect_set_float(p_alpha, alpha);
+
+                while (gs_effect_loop(filter->effect, "SmoothBg")) {
+                    gs_draw_sprite(tex, 0, kBgW, kBgH);
+                }
+
+                gs_blend_state_pop();
+                gs_matrix_pop();
+                gs_texrender_end(dst);
+                filter->bg_smooth_idx = next_idx;
+                filter->bg_smooth_valid = true;
+            }
+        }
+    }
+
     obs_source_release(bg);
     return tex;
 }
@@ -1151,6 +1549,80 @@ static obs_properties_t *filter_properties(void *data)
     return props;
 }
 
+static gs_texture_t *update_bg_plate(FrackgroundFilter *filter, gs_texture_t *src_tex)
+{
+    if (!src_tex || !filter->matte_texture || !filter->effect)
+        return nullptr;
+
+    const bool do_update = !filter->bg_plate_valid || filter->bg_plate_warmup < 24 || (++filter->bg_plate_tick >= 4);
+    if (!do_update) {
+        return filter->bg_plate[filter->bg_plate_idx] ? gs_texrender_get_texture(filter->bg_plate[filter->bg_plate_idx])
+                                                      : nullptr;
+    }
+
+    filter->bg_plate_tick = 0;
+    if (filter->bg_plate_warmup < 24)
+        ++filter->bg_plate_warmup;
+
+    constexpr uint32_t kPlateW = 640;
+    constexpr uint32_t kPlateH = 360;
+    const int next_idx = 1 - filter->bg_plate_idx;
+    if (!filter->bg_plate[next_idx])
+        filter->bg_plate[next_idx] = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+    gs_texrender_t *dst = filter->bg_plate[next_idx];
+    gs_texture_t *prev = (filter->bg_plate_valid && filter->bg_plate[filter->bg_plate_idx])
+                             ? gs_texrender_get_texture(filter->bg_plate[filter->bg_plate_idx])
+                             : nullptr;
+    if (!dst)
+        return prev;
+
+    const bool prev_srgb = gs_framebuffer_srgb_enabled();
+    gs_enable_framebuffer_srgb(false);
+    gs_texrender_reset(dst);
+    if (gs_texrender_begin(dst, kPlateW, kPlateH)) {
+        gs_ortho(0.0f, static_cast<float>(kPlateW), 0.0f, static_cast<float>(kPlateH), -100.0f, 100.0f);
+        gs_matrix_push();
+        gs_matrix_identity();
+        gs_blend_state_push();
+        gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+        gs_eparam_t *p_img = gs_effect_get_param_by_name(filter->effect, "image");
+        gs_eparam_t *p_matte = gs_effect_get_param_by_name(filter->effect, "matte");
+        gs_eparam_t *p_plate = gs_effect_get_param_by_name(filter->effect, "bg_plate");
+        gs_eparam_t *p_has_prev = gs_effect_get_param_by_name(filter->effect, "plate_has_prev");
+        gs_eparam_t *p_rgba = gs_effect_get_param_by_name(filter->effect, "matte_is_rgba");
+        gs_eparam_t *p_texel = gs_effect_get_param_by_name(filter->effect, "matte_texel");
+        if (p_img)
+            gs_effect_set_texture(p_img, src_tex);
+        if (p_matte)
+            gs_effect_set_texture(p_matte, filter->matte_texture);
+        if (p_plate)
+            gs_effect_set_texture(p_plate, prev ? prev : src_tex);
+        if (p_has_prev)
+            gs_effect_set_float(p_has_prev, prev ? 1.0f : 0.0f);
+        if (p_rgba)
+            gs_effect_set_float(p_rgba, filter->matte_is_rgba ? 1.0f : 0.0f);
+        if (p_texel) {
+            struct vec2 texel = {filter->matte_width > 0 ? 1.0f / static_cast<float>(filter->matte_width) : 0.0f,
+                                 filter->matte_height > 0 ? 1.0f / static_cast<float>(filter->matte_height) : 0.0f};
+            gs_effect_set_vec2(p_texel, &texel);
+        }
+
+        while (gs_effect_loop(filter->effect, "UpdatePlate")) {
+            gs_draw_sprite(src_tex, 0, kPlateW, kPlateH);
+        }
+
+        gs_blend_state_pop();
+        gs_matrix_pop();
+        gs_texrender_end(dst);
+        filter->bg_plate_idx = next_idx;
+        filter->bg_plate_valid = true;
+    }
+    gs_enable_framebuffer_srgb(prev_srgb);
+
+    return filter->bg_plate_valid ? gs_texrender_get_texture(filter->bg_plate[filter->bg_plate_idx]) : prev;
+}
+
 static void filter_render(void *data, gs_effect_t *)
 {
     auto *filter = static_cast<FrackgroundFilter *>(data);
@@ -1173,11 +1645,57 @@ static void filter_render(void *data, gs_effect_t *)
     }
 
     update_matte_texture(filter);
+    update_normal_ao_texture(filter);
     gs_texture_t *bg_tex = filter->matte_texture ? render_bg_for_relight(filter, target) : nullptr;
 
-    if (!obs_source_process_filter_begin(filter->source, GS_RGBA, OBS_NO_DIRECT_RENDERING)) {
+    // Pass 1: Capture the exact unmodified input image into source_render so we can
+    // passively learn the studio wall plate on the GPU (~0.02 ms) without extra neural nets!
+    if (!filter->source_render)
+        filter->source_render = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+
+    gs_texture_t *src_tex = nullptr;
+    bool filter_began = false;
+    if (filter->source_render) {
+        const bool prev_srgb = gs_framebuffer_srgb_enabled();
+        gs_enable_framebuffer_srgb(false);
+        gs_texrender_reset(filter->source_render);
+        if (gs_texrender_begin(filter->source_render, width, height)) {
+            const vec4 clear_color = {0.0f, 0.0f, 0.0f, 0.0f};
+            gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+            gs_ortho(0.0f, static_cast<float>(width), 0.0f, static_cast<float>(height), -100.0f, 100.0f);
+            gs_matrix_push();
+            gs_matrix_identity();
+            gs_blend_state_push();
+            gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+            if (obs_source_process_filter_begin(filter->source, GS_RGBA, OBS_NO_DIRECT_RENDERING)) {
+                obs_source_process_filter_end(filter->source, obs_get_base_effect(OBS_EFFECT_DEFAULT), width, height);
+                filter_began = true;
+            }
+
+            gs_blend_state_pop();
+            gs_matrix_pop();
+            gs_texrender_end(filter->source_render);
+            if (filter_began)
+                src_tex = gs_texrender_get_texture(filter->source_render);
+        }
+        gs_enable_framebuffer_srgb(prev_srgb);
+    }
+
+    if (!src_tex) {
         obs_source_skip_video_filter(filter->source);
         return;
+    }
+
+    // Pass 2 (7.5 Hz amortized ~0.01 ms): Update passive auto-learned background wall plate.
+    gs_texture_t *plate_tex = update_bg_plate(filter, src_tex);
+
+    gs_eparam_t *image_param = gs_effect_get_param_by_name(filter->effect, "image");
+    if (image_param) {
+        if (gs_framebuffer_srgb_enabled())
+            gs_effect_set_texture_srgb(image_param, src_tex);
+        else
+            gs_effect_set_texture(image_param, src_tex);
     }
 
     gs_eparam_t *test_matte = gs_effect_get_param_by_name(filter->effect, "test_matte_strength");
@@ -1216,13 +1734,57 @@ static void filter_render(void *data, gs_effect_t *)
     if (use_model_matte)
         gs_effect_set_float(use_model_matte, filter->matte_texture ? 1.0f : 0.0f);
 
+    gs_eparam_t *matte_is_rgba = gs_effect_get_param_by_name(filter->effect, "matte_is_rgba");
+    if (matte_is_rgba)
+        gs_effect_set_float(matte_is_rgba, filter->matte_is_rgba ? 1.0f : 0.0f);
+
+    gs_eparam_t *use_bg_plate = gs_effect_get_param_by_name(filter->effect, "use_bg_plate");
+    if (use_bg_plate)
+        gs_effect_set_float(use_bg_plate, plate_tex ? 1.0f : 0.0f);
+
     gs_eparam_t *use_bg_relight = gs_effect_get_param_by_name(filter->effect, "use_bg_relight");
     if (use_bg_relight)
         gs_effect_set_float(use_bg_relight, bg_tex ? 1.0f : 0.0f);
 
+    const bool has_3d = filter->normal_ao_texture && filter->depth_worker && filter->depth_worker->active();
+    gs_eparam_t *use_3d_normals = gs_effect_get_param_by_name(filter->effect, "use_3d_normals");
+    if (use_3d_normals)
+        gs_effect_set_float(use_3d_normals, has_3d ? 1.0f : 0.0f);
+
+    gs_eparam_t *orig_sh_param = gs_effect_get_param_by_name(filter->effect, "orig_light_sh");
+    if (orig_sh_param) {
+        struct vec4 sh = {filter->orig_light_sh[0], filter->orig_light_sh[1], filter->orig_light_sh[2],
+                          filter->orig_light_sh[3]};
+        gs_effect_set_vec4(orig_sh_param, &sh);
+    }
+
+    gs_eparam_t *fg_tone_param = gs_effect_get_param_by_name(filter->effect, "fg_tone_stats");
+    if (fg_tone_param) {
+        struct vec4 tone = has_3d ? vec4{filter->fg_tone_stats[0], filter->fg_tone_stats[1],
+                                         filter->fg_tone_stats[2], filter->fg_tone_stats[3]}
+                                  : vec4{0.0f, 0.0f, 0.0f, 0.0f};
+        gs_effect_set_vec4(fg_tone_param, &tone);
+    }
+
     gs_eparam_t *matte_param = gs_effect_get_param_by_name(filter->effect, "matte");
     if (matte_param && filter->matte_texture)
         gs_effect_set_texture(matte_param, filter->matte_texture);
+
+    gs_eparam_t *plate_param = gs_effect_get_param_by_name(filter->effect, "bg_plate");
+    if (plate_param) {
+        if (plate_tex)
+            gs_effect_set_texture(plate_param, plate_tex);
+        else if (filter->matte_texture)
+            gs_effect_set_texture(plate_param, filter->matte_texture);
+    }
+
+    gs_eparam_t *normal_ao_param = gs_effect_get_param_by_name(filter->effect, "normal_ao");
+    if (normal_ao_param) {
+        if (has_3d)
+            gs_effect_set_texture(normal_ao_param, filter->normal_ao_texture);
+        else if (filter->matte_texture)
+            gs_effect_set_texture(normal_ao_param, filter->matte_texture);
+    }
 
     gs_eparam_t *bg_param = gs_effect_get_param_by_name(filter->effect, "bg_image");
     if (bg_param) {
@@ -1232,7 +1794,21 @@ static void filter_render(void *data, gs_effect_t *)
             gs_effect_set_texture(bg_param, filter->matte_texture);
     }
 
-    obs_source_process_filter_end(filter->source, filter->effect, width, height);
+    gs_texture_t *bg_smooth_tex =
+        (bg_tex && filter->bg_smooth_valid && filter->bg_smooth[filter->bg_smooth_idx])
+            ? gs_texrender_get_texture(filter->bg_smooth[filter->bg_smooth_idx])
+            : bg_tex;
+    gs_eparam_t *bg_smooth_param = gs_effect_get_param_by_name(filter->effect, "bg_smooth");
+    if (bg_smooth_param) {
+        if (bg_smooth_tex)
+            gs_effect_set_texture(bg_smooth_param, bg_smooth_tex);
+        else if (filter->matte_texture)
+            gs_effect_set_texture(bg_smooth_param, filter->matte_texture);
+    }
+
+    while (gs_effect_loop(filter->effect, "Draw")) {
+        gs_draw_sprite(src_tex, 0, width, height);
+    }
 }
 
 } // namespace

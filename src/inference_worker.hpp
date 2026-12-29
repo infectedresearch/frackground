@@ -8,6 +8,7 @@
 #include "onnx_backend.hpp"
 #include "model_adapter.hpp"
 
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -31,11 +32,16 @@ public:
     uint64_t submit_bgr3(std::vector<uint8_t> packed_bgr, int width, int height, float downsample_ratio);
     uint64_t submit_nv12(std::vector<uint8_t> y_plane, std::vector<uint8_t> uv_plane, int src_width, int src_height,
                          bool full_range, bool flip, int dst_width, int dst_height, float downsample_ratio);
+    void acquire_nv12_buffers(std::vector<uint8_t> &y_plane, std::vector<uint8_t> &uv_plane);
     bool wait_for_submit(uint64_t submit_id, int timeout_ms);
     bool latest_matte(MatteFrameResult &result) const;
     bool latest_matte_u8(int &width, int &height, std::vector<uint8_t> &alpha) const;
     bool latest_matte_bytes(int &width, int &height, std::vector<uint8_t> &bytes, bool &is_rgba) const;
     uint64_t latest_matte_sequence() const;
+    uint64_t completed_submit_id() const;
+    uint64_t matte_sequence_for_submit(uint64_t target_submit_id) const;
+    bool matte_for_submit(uint64_t target_submit_id, uint64_t &out_sequence, int &width, int &height,
+                          std::vector<uint8_t> &bytes, bool &is_rgba) const;
 
     [[nodiscard]] std::string status() const;
     [[nodiscard]] bool model_loaded() const;
@@ -64,6 +70,8 @@ private:
     std::vector<uint8_t> pending_bgr3_;
     std::vector<uint8_t> pending_nv12_y_;
     std::vector<uint8_t> pending_nv12_uv_;
+    std::vector<uint8_t> recycled_nv12_y_;
+    std::vector<uint8_t> recycled_nv12_uv_;
     int pending_nv12_src_width_ = 0;
     int pending_nv12_src_height_ = 0;
     bool pending_nv12_full_range_ = false;
@@ -74,8 +82,21 @@ private:
     uint64_t next_submit_id_ = 0;
     uint64_t pending_submit_id_ = 0;
     uint64_t completed_submit_id_ = 0;
+    struct MatteHistoryEntry {
+        uint64_t submit_id = 0;
+        uint64_t sequence = 0;
+        int width = 0;
+        int height = 0;
+        bool is_rgba = false;
+        std::vector<uint8_t> bytes;
+    };
+    static constexpr size_t kMaxMatteHistory = 4;
+
     MatteFrameResult latest_matte_;
     std::vector<uint8_t> latest_matte_u8_;
+    std::array<MatteHistoryEntry, kMaxMatteHistory> matte_history_;
+    size_t matte_history_count_ = 0;
+    size_t matte_history_next_ = 0;
     int matte_u8_width_ = 0;
     int matte_u8_height_ = 0;
     bool matte_is_rgba_ = false;

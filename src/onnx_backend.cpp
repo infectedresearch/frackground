@@ -352,6 +352,7 @@ bool OnnxBackend::Impl::run_rvm_bound(const uint16_t *src_fp16, size_t count, in
         result.height = static_cast<int>(alpha_shape[2]);
         const size_t alpha_values = static_cast<size_t>(result.width) * static_cast<size_t>(result.height);
         result.alpha_u8.resize(alpha_values);
+        result.is_rgba = false;
         pack_pha_f16_to_u8(outputs[static_cast<size_t>(pha_index)].GetTensorData<uint16_t>(), result.width,
                            result.height, result.alpha_u8.data());
 
@@ -408,7 +409,11 @@ bool OnnxBackend::load_model(const std::string &model_path, bool prefer_cuda)
             if (provider == "CUDA") {
                 preload_cudnn_symbols();
                 Ort::CUDAProviderOptions cuda_options;
-                cuda_options.Update({{"device_id", "0"}, {"cudnn_conv_algo_search", "HEURISTIC"}});
+                cuda_options.Update({
+                    {"device_id", "0"},
+                    {"cudnn_conv_algo_search", "HEURISTIC"},
+                    {"do_copy_in_default_stream", "0"},
+                });
                 options.AppendExecutionProvider_CUDA_V2(*cuda_options);
             } else if (provider == "MIGraphX") {
                 OrtMIGraphXProviderOptions migraphx_options = {};

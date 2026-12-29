@@ -12,12 +12,14 @@ Frackground tracks head movement while preserving hair and face detail. A higher
 
 ## Features
 
-- OBS video filter for person/background separation.
+- OBS video filter for person/background separation with RVM ResNet50 / MobileNetV3 matting.
+- Real-time 3D PBR spatial relighting (`Depth-Anything-V2-Small`) with ray-marched self-shadowing, cast background wall shadows, black-point/contrast matching, and automatic OBS scene background detection.
+- Zero-NN GPU auto-learned wall-plate hair edge solver (`C = αF + (1−α)B`) that removes white/bright wall fringe around fine hair while preserving specular highlights on skin and glasses.
 - Dog mode using bundled Mask R-CNN instance segmentation.
 - Transparent output for compositing over any OBS scene.
 - Auto greenscreen-style background removal without a physical green screen.
-- ONNX Runtime backend with CUDA when available. Resolution drops automatically if inference is too slow.
-- Async worker thread so model loading and inference do not block OBS rendering.
+- ONNX Runtime backend with non-blocking CUDA streams and automatic resolution step-down under sustained load.
+- Async worker threads with pre-allocated buffer pools so model loading and inference do not stall OBS rendering.
 - Raw frame path for common camera/media formats.
 - Debug mask preview for tuning.
 
@@ -62,10 +64,11 @@ cmake --build build
 
 ```sh
 bash scripts/download-rvm-models.sh
+bash scripts/download-depth-model.sh
 bash scripts/download-maskrcnn-models.sh
 ```
 
-This downloads the RobustVideoMatting FP16 ONNX models (`rvm_resnet50_fp16.onnx` for High quality and `rvm_mobilenetv3_fp16.onnx` for Fast) and the Mask R-CNN INT8 ONNX model into `models/`. If present, the models are installed beside the plugin and selected internally by the Human/Dog subject and Quality settings. Release packaging downloads all models before staging the artifact so they are bundled with the installed plugin.
+This downloads the RobustVideoMatting FP16 ONNX models (`rvm_resnet50_fp16.onnx` for High quality and `rvm_mobilenetv3_fp16.onnx` for Fast), the Depth-Anything-V2-Small FP16 ONNX model (`dav2_small_fp16.onnx` for 3D PBR relighting and shadows), and the Mask R-CNN INT8 ONNX model into `models/`. If present, the models are installed beside the plugin and selected internally by the Human/Dog subject and Quality settings. Release packaging downloads all models before staging the artifact so they are bundled with the installed plugin.
 
 ## Local Install
 
@@ -94,7 +97,7 @@ Restart OBS, add the `Frackground Background Removal` filter to a video source, 
 
 ## Ready-To-Test Defaults
 
-- Models: `rvm_resnet50_fp16.onnx` (`High`) and `rvm_mobilenetv3_fp16.onnx` (`Fast`) installed beside the plugin.
+- Models: `rvm_resnet50_fp16.onnx` (`High`), `rvm_mobilenetv3_fp16.onnx` (`Fast`), and `dav2_small_fp16.onnx` (3D PBR relighting & shadows) installed beside the plugin.
 - Dog segmentation model: `MaskRCNN-12-int8.onnx` installed beside the plugin.
 - Subject: `Human` by default; switch to `Dog` for dog masks.
 - Quality: `High (ResNet50)` by default (switch to `Fast (MobileNetV3)` on mid-range GPUs).
@@ -132,6 +135,15 @@ bash scripts/package-linux.sh
 ```
 
 The artifact is written to `dist/` and uses OBS's expected user install layout.
+
+## Curated Optical f/1.8 Background Pack
+
+Releases also ship a companion background pack (`frackground-backgrounds-<version>.tar.gz` / `.zip`) containing 9 seamless 1080p30 animated loops and 9 matching static stills graded with true Z-depth optical f/1.8 bokeh and real physical motion (moving sleeper train, refractive glass raindrops, warm fire/oil-lamp bounce, and exterior tree wind-sway).
+
+To use in OBS:
+1. Extract the background pack to a folder (e.g. `~/Pictures/frackground-backgrounds/`).
+2. Add any `.mp4` as an OBS **Media Source** (check **Loop**) or any `.png` as an **Image** source directly below your camera source in the scene.
+3. Keep **`Match background lighting`** enabled on your Frackground filter — Frackground automatically detects the visible background source behind your camera and matches 3D directional lighting, shadows, and contrast.
 
 ## Troubleshooting
 

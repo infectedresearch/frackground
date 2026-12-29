@@ -1,5 +1,30 @@
 # Release Notes
 
+## v0.1.0-alpha.5
+
+Real-time 3D PBR spatial relighting, live 3D shadows, zero-NN GPU wall-plate hair solver, 0-skip frame pacing, and companion f/1.8 background pack.
+
+### 3D PBR Relighting & Shadows
+- Bundle `dav2_small_fp16.onnx` (`Depth-Anything-V2-Small`, 20 Hz CUDA depth & surface normals) for per-pixel 3D spatial relighting under the **`Match background lighting`** slider.
+- Per-pixel 3D spatial light vectors with steep inverse-square falloff, perceptual exponential shadow-side contrast, spherical-harmonic de-lighting, backlit hair rim glow, and GPU temporal EMA stabilization.
+- Real-time 3D ray-marched self-shadowing across face/shoulders plus live soft cast shadow projected onto the background wall away from dominant room lights.
+- Automatic black-point and dynamic contrast matching so dark clothing aligns with the background scene's contrast floor without lifting blacks.
+
+### Hair Edge Solver & Motion Quality
+- Zero-NN GPU Auto-Learned Wall-Plate Hair Solver (`UpdatePlate` at 640×360 with 4-neighbor inward wall diffusion) solving `C = αF + (1−α)B` strictly on semi-transparent hair fringe (`α < 0.965`) so specular highlights on skin and glasses remain untouched.
+- RVM neural foreground (`fgr`) decontamination paired with inward-only `Edge softness` and zero-blocking frame-sync ring buffer to eliminate motion trails and white hair outlines.
+
+### Performance & Reliability
+- Pre-allocated frame/inference buffer pools to eliminate per-frame `mmap`/`munmap` page-fault storms.
+- 20× fewer `PSDraw` texture fetches via pre-diffused wall plate plus non-blocking CUDA streams (`do_copy_in_default_stream = 0`), maintaining smooth 30/60 fps OBS render pacing with zero ongoing skipped frames.
+- Hook OBS `"enable"` signal so disabled Frackground filters skip CUDA model loads completely.
+
+### Companion Release Asset: Optical f/1.8 Background Pack
+Shipped separately as `frackground-backgrounds-v0.1.0-alpha.5.tar.gz` (and `.zip`) to keep the source repository lightweight:
+- **9 seamless 1080p30 animated loops** + **9 matching static PNGs** graded with true Depth-Anything-V2 Z-depth optical f/1.8 bokeh, highlight halation, subtle lateral CA, natural vignette, and camera sensor grain.
+- Real physical motion only: perspective-mapped moving sleeper train (`winter_night_train.mp4`), refractive glass raindrops & wet-street reflection shimmer (`hotel_room_rainy_skyline.mp4`, `late_night_diner_corner.mp4`, `rainy_cafe_booth.mp4`, `fireside_jazz_study.mp4`), turbulent fireplace/oil-lamp displacement & multiplicative room bounce (`cabin_snowstorm_oil_lamp.mp4`, `fireside_jazz_study.mp4`), and organic exterior tree wind-sway (`pnw_sunroom_overcast.mp4`, `cozy_apartment_dusk_real.mp4`, `cabin_snowstorm_oil_lamp.mp4`).
+- Add any `.mp4` as an OBS **Media Source** (enable **Loop**) directly behind your Frackground camera source and Frackground's 3D relighting locks on automatically.
+
 ## v0.1.0-alpha.4
 
 Fix 60fps OBS render lag and add automatic background lighting matching.
@@ -40,7 +65,7 @@ Rename primary resource identity to Frackground for OBS Forum policy compliance.
 Extract the release archive into your home directory:
 
 ```sh
-tar -xzf frackground-v0.1.0-alpha.4-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+tar -xzf frackground-v0.1.0-alpha.5-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 ```
 
 Then restart OBS and add `Frackground Background Removal` as a filter on a video source.
@@ -53,8 +78,10 @@ frackground/
 └── share/obs/obs-plugins/frackground/
     ├── frackground.effect
     ├── locale/en-US.ini
+    ├── dav2_small_fp16.onnx
     ├── MaskRCNN-12-int8.onnx
-    └── rvm_mobilenetv3_fp16.onnx
+    ├── rvm_mobilenetv3_fp16.onnx
+    └── rvm_resnet50_fp16.onnx
 ```
 
 ### Test Checklist

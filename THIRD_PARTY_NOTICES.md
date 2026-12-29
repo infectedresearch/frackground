@@ -1,16 +1,27 @@
 # Third-Party Notices
 
-## RobustVideoMatting Model
+## RobustVideoMatting Models
 
-This project can bundle `rvm_mobilenetv3_fp16.onnx`, the MobileNetV3 FP16 ONNX model from RobustVideoMatting.
+This project can bundle `rvm_mobilenetv3_fp16.onnx` and `rvm_resnet50_fp16.onnx`, the MobileNetV3 and ResNet50 FP16 ONNX models from RobustVideoMatting.
 
 - Project: RobustVideoMatting
 - Author: Peter Lin and contributors
 - Source: https://github.com/PeterL1n/RobustVideoMatting
-- Model release: https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp16.onnx
+- Model release: https://github.com/PeterL1n/RobustVideoMatting/releases/tag/v1.0.0
 - License: GPL-3.0
 
 The model license is compatible with this project's GPL-3.0-or-later licensing. When distributing a binary artifact with the model, provide this notice and source links.
+
+## Depth Anything V2 Small Model
+
+This project can bundle `dav2_small_fp16.onnx`, the Depth-Anything-V2-Small FP16 ONNX model used for real-time 3D depth/normal estimation and PBR scene relighting.
+
+- Project: Depth Anything V2
+- Source: https://github.com/DepthAnything/Depth-Anything-V2
+- ONNX export: https://huggingface.co/onnx-community/depth-anything-v2-small
+- License: Apache-2.0
+
+The Apache-2.0 license is compatible with GPL-3.0-or-later.
 
 ## ONNX Model Zoo Mask R-CNN Model
 

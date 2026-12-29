@@ -17,7 +17,18 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#if defined(__linux__)
 #include <dlfcn.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -184,12 +195,17 @@ struct GpuUtil {
 
 static GpuUtil read_nvidia_gpu_util()
 {
+#if defined(__linux__) || defined(_WIN32)
     struct NvmlUtilization {
         unsigned gpu;
         unsigned memory;
     };
 
+#if defined(_WIN32)
+    static HMODULE lib = nullptr;
+#else
     static void *lib = nullptr;
+#endif
     static int (*nvml_init)() = nullptr;
     static int (*nvml_get_handle)(unsigned, void **) = nullptr;
     static int (*nvml_get_util)(void *, NvmlUtilization *) = nullptr;
@@ -208,6 +224,23 @@ static GpuUtil read_nvidia_gpu_util()
         return {};
 
     if (!lib) {
+#if defined(_WIN32)
+        lib = LoadLibraryA("nvml.dll");
+        if (!lib) {
+            init_failed = true;
+            return {};
+        }
+        nvml_init = reinterpret_cast<int (*)()>(GetProcAddress(lib, "nvmlInit_v2"));
+        if (!nvml_init)
+            nvml_init = reinterpret_cast<int (*)()>(GetProcAddress(lib, "nvmlInit"));
+        nvml_get_handle =
+            reinterpret_cast<int (*)(unsigned, void **)>(GetProcAddress(lib, "nvmlDeviceGetHandleByIndex_v2"));
+        if (!nvml_get_handle)
+            nvml_get_handle =
+                reinterpret_cast<int (*)(unsigned, void **)>(GetProcAddress(lib, "nvmlDeviceGetHandleByIndex"));
+        nvml_get_util =
+            reinterpret_cast<int (*)(void *, NvmlUtilization *)>(GetProcAddress(lib, "nvmlDeviceGetUtilizationRates"));
+#else
         lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (!lib) {
             init_failed = true;
@@ -222,6 +255,7 @@ static GpuUtil read_nvidia_gpu_util()
                 reinterpret_cast<int (*)(unsigned, void **)>(dlsym(lib, "nvmlDeviceGetHandleByIndex"));
         nvml_get_util =
             reinterpret_cast<int (*)(void *, NvmlUtilization *)>(dlsym(lib, "nvmlDeviceGetUtilizationRates"));
+#endif
         if (!nvml_init || !nvml_get_handle || !nvml_get_util || nvml_init() != 0) {
             init_failed = true;
             return {};
@@ -236,6 +270,9 @@ static GpuUtil read_nvidia_gpu_util()
     cached.ok = true;
     cached.gpu = util.gpu;
     return cached;
+#else
+    return {};
+#endif
 }
 
 static std::string short_gpu_name(const std::string &name)
@@ -259,6 +296,14 @@ static std::string describe_compute_device(const FrackgroundFilter *filter)
             return "NVIDIA GPU";
         return short_gpu_name(filter->device_label);
     }
+    if (filter->inference_worker->using_gpu()) {
+        const std::string provider = filter->inference_worker->active_provider();
+        if (provider == "DirectML")
+            return "DirectML GPU";
+        if (provider == "CoreML")
+            return "Apple Silicon (CoreML)";
+        return provider + " GPU";
+    }
     return "CPU";
 }
 
@@ -279,7 +324,7 @@ static RuntimeHealth runtime_health(const FrackgroundFilter *filter)
 {
     if (!filter->inference_worker || !filter->inference_worker->model_loaded())
         return RuntimeHealth::Starting;
-    if (!filter->inference_worker->using_cuda())
+    if (!filter->inference_worker->using_gpu())
         return RuntimeHealth::Bad;
     if (filter->scaled_down)
         return RuntimeHealth::Reduced;
@@ -375,12 +420,11 @@ static void maybe_adapt_inference_size(FrackgroundFilter *filter)
     if (!filter->inference_worker || !filter->inference_worker->model_loaded())
         return;
 
-    if (!filter->inference_worker->using_cuda()) {
+    if (!filter->inference_worker->using_gpu()) {
         if (!filter->warned_cpu) {
             filter->warned_cpu = true;
             blog(LOG_WARNING,
-                 "[frackground] CUDA is not active; running on CPU. Live 60fps matting will stutter. "
-                 "Install ONNX Runtime with CUDA (e.g. onnxruntime-cuda).");
+                 "[frackground] GPU execution provider is not active; running on CPU. Live 60fps matting will stutter.");
         }
         apply_inference_size(filter, 512, 288, "cpu fallback");
         return;
@@ -465,14 +509,14 @@ static void filter_update(void *data, obs_data_t *settings)
     // RVM runs on the near-full-resolution frame; its downsample_ratio keeps the
     // encoder cheap while the guided upsampler emits a full-res matte.
     filter->model_config.quality_mode = QualityMode::Quality;
-    const bool cuda_listed = filter->inference_worker && filter->inference_worker->cuda_available();
-    if (filter->device_label.empty() && cuda_listed)
+    const bool gpu_listed = filter->inference_worker && filter->inference_worker->gpu_available();
+    if (filter->device_label.empty() && filter->inference_worker && filter->inference_worker->cuda_available())
         filter->device_label = detect_nvidia_gpu_name();
     const bool subject_changed = filter->last_subject != subject || filter->last_quality != quality;
     if (!filter->size_initialized || subject_changed) {
-        filter->model_config.inference_width = dog_mode ? 960 : (cuda_listed ? 1280 : 512);
-        filter->model_config.inference_height = dog_mode ? 640 : (cuda_listed ? 720 : 288);
-        filter->scaled_down = !dog_mode && !cuda_listed;
+        filter->model_config.inference_width = dog_mode ? 960 : (gpu_listed ? 1280 : 512);
+        filter->model_config.inference_height = dog_mode ? 640 : (gpu_listed ? 720 : 288);
+        filter->scaled_down = !dog_mode && !gpu_listed;
         filter->size_initialized = true;
         filter->last_subject = subject;
         filter->last_quality = quality;
@@ -538,7 +582,7 @@ static void filter_update(void *data, obs_data_t *settings)
     filter->depth_model_path = module_file_string("dav2_small_fp16.onnx");
     if (filter->depth_worker) {
         const bool depth_enabled = !dog_mode && filter->scene_match > 0.001f && !filter->depth_model_path.empty() &&
-                                   filter->inference_worker && filter->inference_worker->cuda_available();
+                                   filter->inference_worker && filter->inference_worker->gpu_available();
         filter->depth_worker->configure(filter->depth_model_path, depth_enabled);
     }
 
@@ -1245,9 +1289,9 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
         provider_list << providers[i];
     }
     blog(LOG_INFO, "[frackground] ONNX Runtime providers: %s", provider_list.str().c_str());
-    blog(filter->inference_worker->cuda_available() ? LOG_INFO : LOG_WARNING,
-         "[frackground] CUDA execution provider %s",
-         filter->inference_worker->cuda_available() ? "available" : "not available");
+    blog(filter->inference_worker->gpu_available() ? LOG_INFO : LOG_WARNING,
+         "[frackground] GPU execution provider %s",
+         filter->inference_worker->gpu_available() ? "available" : "not available");
     blog(filter->inference_worker->migraphx_available() ? LOG_INFO : LOG_WARNING,
          "[frackground] MIGraphX execution provider %s",
          filter->inference_worker->migraphx_available() ? "available" : "not available");

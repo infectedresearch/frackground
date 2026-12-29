@@ -1,0 +1,294 @@
+name: Build Cross-Platform Installers
+
+on:
+  push:
+    branches: [main, "feat/cross-platform"]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string (e.g. v0.1.0-alpha.6)"
+        required: false
+        default: ""
+
+env:
+  OBS_VERSION: "31.1.1"
+  ORT_DML_VERSION: "1.24.4"
+  DIRECTML_VERSION: "1.15.4"
+  ORT_MACOS_VERSION: "1.32.0"
+
+jobs:
+  windows-x64:
+    name: Windows x64 (DirectML + Inno Setup Installer)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          $v = "${{ inputs.version }}"
+          if (-not $v) {
+            if ($env:GITHUB_REF_TYPE -eq "tag") {
+              $v = $env:GITHUB_REF_NAME
+            } else {
+              $v = "v0.1.0-alpha.6-dev"
+            }
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "clean_version=$($v.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Fetch OBS Studio Windows SDK (headers + obs.lib)
+        run: |
+          New-Item -ItemType Directory -Force -Path deps\obs | Out-Null
+          curl.exe -fsSL -o deps\obs-win.zip "https://github.com/obsproject/obs-studio/releases/download/$env:OBS_VERSION/OBS-Studio-$env:OBS_VERSION-Windows-x64.zip"
+          curl.exe -fsSL -o deps\obs-src.tar.gz "https://github.com/obsproject/obs-studio/releases/download/$env:OBS_VERSION/OBS-Studio-$env:OBS_VERSION-Sources.tar.gz"
+
+          Expand-Archive -Path deps\obs-win.zip -DestinationPath deps\obs-bin -Force
+          New-Item -ItemType Directory -Force -Path deps\obs-src | Out-Null
+          tar -xzf deps\obs-src.tar.gz -C deps\obs-src --strip-components=1 "obs-studio-$env:OBS_VERSION-sources/libobs"
+
+          # Minimal obsconfig.h required by libobs headers
+          @"
+          #pragma once
+          #define OBS_DATA_PATH "data"
+          #define OBS_PLUGIN_PATH "obs-plugins/64bit"
+          #define OBS_PLUGIN_DESTINATION "obs-plugins/64bit"
+          #define OBS_RELEASE_CANDIDATE 0
+          #define OBS_BETA 0
+          "@ | Set-Content -Encoding UTF8 deps\obs-src\libobs\obsconfig.h
+
+          # Generate obs.lib import library directly from official obs.dll exports
+          $obsDll = "deps\obs-bin\bin\64bit\obs.dll"
+          if (-not (Test-Path $obsDll)) { throw "obs.dll not found at $obsDll" }
+          $exports = dumpbin /exports $obsDll
+          $defLines = @("LIBRARY obs.dll", "EXPORTS")
+          foreach ($line in $exports) {
+            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_@?$]*)') {
+              $defLines += "  $($Matches[1])"
+            }
+          }
+          $defLines | Set-Content -Encoding ASCII deps\obs\obs.def
+          lib /nologo /def:deps\obs\obs.def /machine:x64 /out:deps\obs\obs.lib
+          Write-Host "Generated deps\obs\obs.lib with $($defLines.Count - 2) exports"
+
+      - name: Fetch ONNX Runtime DirectML + DirectML NuGet packages
+        run: |
+          New-Item -ItemType Directory -Force -Path deps\ort-dml, deps\directml | Out-Null
+          curl.exe -fsSL -o deps\ort-dml.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/$env:ORT_DML_VERSION/microsoft.ml.onnxruntime.directml.$env:ORT_DML_VERSION.nupkg"
+          curl.exe -fsSL -o deps\directml.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/$env:DIRECTML_VERSION/microsoft.ai.directml.$env:DIRECTML_VERSION.nupkg"
+          Expand-Archive -Path deps\ort-dml.nupkg -DestinationPath deps\ort-dml -Force
+          Expand-Archive -Path deps\directml.nupkg -DestinationPath deps\directml -Force
+          Get-ChildItem -Recurse deps\ort-dml\build\native\include | Select-Object FullName
+          Get-ChildItem -Recurse deps\ort-dml\runtimes\win-x64\native | Select-Object FullName
+          Get-ChildItem -Recurse deps\directml\bin\x64-win | Select-Object FullName
+
+      - name: Download ONNX models
+        run: |
+          New-Item -ItemType Directory -Force -Path models | Out-Null
+          curl.exe -fsSL -o models\rvm_mobilenetv3_fp16.onnx "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp16.onnx"
+          curl.exe -fsSL -o models\rvm_resnet50_fp16.onnx "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_resnet50_fp16.onnx"
+          curl.exe -fsSL -o models\dav2_small_fp16.onnx "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx"
+          curl.exe -fsSL -o models\MaskRCNN-12-int8.onnx "https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/mask-rcnn/model/MaskRCNN-12-int8.onnx"
+
+      - name: Configure and build with CMake (MSVC Ninja Release)
+        run: |
+          $root = (Get-Location).Path
+          cmake -S . -B build-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DFRACKGROUND_BUILD_E2E=ON `
+            -DFRACKGROUND_OBS_INCLUDE_DIR="$root\deps\obs-src\libobs" `
+            -DFRACKGROUND_OBS_LIB="$root\deps\obs\obs.lib" `
+            -DFRACKGROUND_ORT_INCLUDE_DIR="$root\deps\ort-dml\build\native\include" `
+            -DFRACKGROUND_ORT_LIB="$root\deps\ort-dml\runtimes\win-x64\native\onnxruntime.lib"
+          cmake --build build-win64 --parallel
+
+      - name: Validate D3D11 HLSL shader with Microsoft fxc.exe
+        run: |
+          python tools\check_hlsl_fxc.py data\frackground.effect
+
+      - name: Verify DLL dependencies and run ONNX model probes
+        run: |
+          dumpbin /dependents build-win64\frackground.dll
+          Copy-Item deps\ort-dml\runtimes\win-x64\native\onnxruntime.dll build-win64\
+          Copy-Item deps\directml\bin\x64-win\DirectML.dll build-win64\
+          .\build-win64\frackground-probe.exe models\rvm_mobilenetv3_fp16.onnx
+          .\build-win64\frackground-probe.exe models\rvm_resnet50_fp16.onnx
+          .\build-win64\frackground-probe.exe models\dav2_small_fp16.onnx depth
+          .\build-win64\frackground-probe.exe models\MaskRCNN-12-int8.onnx maskrcnn cpu
+
+      - name: Stage plugin and build Inno Setup installer (.exe)
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $cleanVer = "${{ steps.meta.outputs.clean_version }}"
+          $stage = "dist\win64-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          cmake --install build-win64 --prefix $stage
+          Copy-Item deps\ort-dml\runtimes\win-x64\native\onnxruntime.dll "$stage\bin\64bit\"
+          Copy-Item deps\directml\bin\x64-win\DirectML.dll "$stage\bin\64bit\"
+          Copy-Item README.md, RELEASE.md, LICENSE, THIRD_PARTY_NOTICES.md "$stage\"
+
+          iscc /DMyAppVersion="$cleanVer" `
+               /DStageDir="..\..\dist\win64-stage" `
+               /DOutputDir="..\..\dist" `
+               /DOutputBaseName="frackground-$ver-windows-x64-installer" `
+               packaging\windows\frackground.iss
+
+          Get-ChildItem dist\frackground-$ver-windows-x64-installer.exe | Format-Table Name, Length
+          Get-FileHash -Algorithm SHA256 dist\frackground-$ver-windows-x64-installer.exe
+
+      - name: Run real Windows installer and live libobs D3D11 E2E test
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $installer = (Resolve-Path "dist\frackground-$ver-windows-x64-installer.exe").Path
+          Write-Host "Installing $installer silently..."
+          $p = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer exited with code $($p.ExitCode)" }
+
+          $installedRoot = "C:\ProgramData\obs-studio\plugins\frackground"
+          $pluginBin = "$installedRoot\bin\64bit\frackground.dll"
+          $pluginData = "$installedRoot\data"
+          Get-ChildItem -Recurse $installedRoot | Select-Object FullName, Length
+          if (-not (Test-Path $pluginBin)) { throw "Installed plugin missing at $pluginBin" }
+          if (-not (Test-Path "$installedRoot\bin\64bit\onnxruntime.dll")) { throw "onnxruntime.dll missing" }
+          if (-not (Test-Path "$installedRoot\bin\64bit\DirectML.dll")) { throw "DirectML.dll missing" }
+          if (-not (Test-Path "$pluginData\frackground.effect")) { throw "frackground.effect missing" }
+
+          Copy-Item build-win64\frackground-e2e.exe deps\obs-bin\bin\64bit\frackground-e2e.exe -Force
+          Push-Location deps\obs-bin\bin\64bit
+          try {
+            .\frackground-e2e.exe $pluginBin $pluginData libobs-d3d11
+            if ($LASTEXITCODE -ne 0) { throw "frackground-e2e failed with code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frackground-windows-x64-installer
+          path: dist/frackground-*-windows-x64-installer.exe
+
+  macos-arm64:
+    name: macOS Apple Silicon arm64 (CoreML + .pkg Installer)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          v="${{ inputs.version }}"
+          if [[ -z "$v" ]]; then
+            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              v="${GITHUB_REF_NAME}"
+            else
+              v="v0.1.0-alpha.6-dev"
+            fi
+          fi
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch OBS Studio macOS Apple Silicon SDK (headers + libobs.framework)
+        run: |
+          mkdir -p deps/obs-src deps/obs-fw
+          curl -fsSL -o deps/obs-macos.dmg "https://github.com/obsproject/obs-studio/releases/download/${OBS_VERSION}/OBS-Studio-${OBS_VERSION}-macOS-Apple.dmg"
+          curl -fsSL -o deps/obs-src.tar.gz "https://github.com/obsproject/obs-studio/releases/download/${OBS_VERSION}/OBS-Studio-${OBS_VERSION}-Sources.tar.gz"
+
+          tar -xzf deps/obs-src.tar.gz -C deps/obs-src --strip-components=1 "obs-studio-${OBS_VERSION}-sources/libobs"
+          cat > deps/obs-src/libobs/obsconfig.h << 'EOF'
+          #pragma once
+          #define OBS_DATA_PATH "data"
+          #define OBS_PLUGIN_PATH "obs-plugins"
+          #define OBS_PLUGIN_DESTINATION "obs-plugins"
+          #define OBS_RELEASE_CANDIDATE 0
+          #define OBS_BETA 0
+          EOF
+
+          hdiutil attach deps/obs-macos.dmg -nobrowse -readonly -mountpoint /tmp/obs-mnt
+          cp -R /tmp/obs-mnt/OBS.app deps/OBS.app
+          hdiutil detach /tmp/obs-mnt
+          otool -D deps/OBS.app/Contents/Frameworks/libobs.framework/Versions/A/libobs
+
+      - name: Fetch ONNX Runtime macOS arm64 (with CoreML EP)
+        run: |
+          mkdir -p deps/ort-macos
+          curl -fsSL -o deps/ort-macos.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_MACOS_VERSION}/onnxruntime-osx-arm64-${ORT_MACOS_VERSION}.tgz"
+          tar -xzf deps/ort-macos.tgz -C deps/ort-macos --strip-components=1
+          ls -la deps/ort-macos/lib/
+
+      - name: Download ONNX models
+        run: |
+          bash scripts/download-rvm-models.sh
+          bash scripts/download-depth-model.sh
+          bash scripts/download-maskrcnn-models.sh
+
+      - name: Configure and build with CMake (Apple Silicon arm64)
+        run: |
+          ROOT="$(pwd)"
+          cmake -S . -B build-macos \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DFRACKGROUND_BUILD_E2E=ON \
+            -DFRACKGROUND_OBS_INCLUDE_DIR="${ROOT}/deps/obs-src/libobs" \
+            -DFRACKGROUND_OBS_LIB="${ROOT}/deps/OBS.app/Contents/Frameworks/libobs.framework/Versions/A/libobs" \
+            -DFRACKGROUND_ORT_INCLUDE_DIR="${ROOT}/deps/ort-macos/include" \
+            -DFRACKGROUND_ORT_LIB="${ROOT}/deps/ort-macos/lib/libonnxruntime.dylib"
+          cmake --build build-macos --parallel
+
+      - name: Run ONNX model probes on real Apple Silicon (CoreML)
+        run: |
+          export DYLD_LIBRARY_PATH="$(pwd)/deps/ort-macos/lib"
+          ./build-macos/frackground-probe models/rvm_mobilenetv3_fp16.onnx
+          ./build-macos/frackground-probe models/rvm_resnet50_fp16.onnx
+          ./build-macos/frackground-probe models/dav2_small_fp16.onnx depth
+          ./build-macos/frackground-probe models/MaskRCNN-12-int8.onnx maskrcnn cpu
+
+      - name: Build native macOS .pkg installer
+        run: |
+          chmod +x scripts/package-macos.sh
+          bash scripts/package-macos.sh "${{ steps.meta.outputs.version }}" "$(pwd)/build-macos" "$(pwd)/deps/ort-macos/lib"
+          ls -lh dist/frackground-*-macos-arm64.pkg
+          shasum -a 256 dist/frackground-*-macos-arm64.pkg
+
+      - name: Run real macOS .pkg installer and live libobs Metal/OpenGL E2E test
+        run: |
+          ver="${{ steps.meta.outputs.version }}"
+          pkg="$(pwd)/dist/frackground-${ver}-macos-arm64.pkg"
+          echo "Installing ${pkg}..."
+          sudo installer -pkg "${pkg}" -target /
+          installed="/Library/Application Support/obs-studio/plugins/frackground.plugin"
+          ls -la "${installed}/Contents/MacOS" "${installed}/Contents/Frameworks" "${installed}/Contents/Resources"
+          codesign --verify --deep --strict "${installed}"
+
+          cp build-macos/frackground-e2e deps/OBS.app/Contents/MacOS/frackground-e2e
+          codesign --force --sign - deps/OBS.app/Contents/MacOS/frackground-e2e
+          ls -la deps/OBS.app/Contents/Frameworks/ | grep -i obs || true
+          if [[ -e "deps/OBS.app/Contents/Frameworks/libobs-opengl.framework/Versions/A/libobs-opengl" ]]; then
+            GFX_MOD="../Frameworks/libobs-opengl.framework/Versions/A/libobs-opengl"
+          elif [[ -e "deps/OBS.app/Contents/Frameworks/libobs-opengl.dylib" ]]; then
+            GFX_MOD="libobs-opengl.dylib"
+          else
+            GFX_MOD="libobs-opengl.1.dylib"
+          fi
+          echo "Using OBS macOS graphics module: ${GFX_MOD}"
+          (cd deps/OBS.app/Contents/MacOS && \
+            ./frackground-e2e \
+              "${installed}/Contents/MacOS/frackground" \
+              "${installed}/Contents/Resources" \
+              "${GFX_MOD}")
+
+      - name: Upload macOS .pkg installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frackground-macos-arm64-pkg
+          path: dist/frackground-*-macos-arm64.pkg

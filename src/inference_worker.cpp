@@ -374,6 +374,18 @@ bool InferenceWorker::using_cuda() const
     return using_cuda_;
 }
 
+bool InferenceWorker::using_gpu() const
+{
+    std::lock_guard lock(mutex_);
+    return using_gpu_;
+}
+
+std::string InferenceWorker::active_provider() const
+{
+    std::lock_guard lock(mutex_);
+    return active_provider_;
+}
+
 void InferenceWorker::run()
 {
     std::vector<uint16_t> fp16_scratch;
@@ -466,6 +478,8 @@ void InferenceWorker::run()
                     std::lock_guard lock(mutex_);
                     loaded_ = loaded;
                     using_cuda_ = backend_.using_cuda();
+                    using_gpu_ = backend_.using_gpu();
+                    active_provider_ = backend_.active_provider();
                     last_inference_ms_ = 0;
                     status_ = backend_.status() + "; " + adapter_status;
                 }
@@ -477,6 +491,8 @@ void InferenceWorker::run()
                 std::lock_guard lock(mutex_);
                 loaded_ = loaded;
                 using_cuda_ = false;
+                using_gpu_ = false;
+                active_provider_ = "CPU";
                 last_inference_ms_ = 0;
                 latest_matte_ = {};
                 latest_matte_u8_.clear();

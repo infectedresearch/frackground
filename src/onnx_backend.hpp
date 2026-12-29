@@ -54,11 +54,17 @@ public:
     bool run_maskrcnn_frame(const std::vector<float> &rgb_chw, int width, int height, int target_class,
                             float score_threshold, float mask_threshold, int expand_pixels, MatteFrameResult &result,
                             std::string &error);
+    bool run_depth_smoke_test(int width, int height, std::string &error);
     void reset_rvm_state();
     void unload_model();
 
     [[nodiscard]] bool cuda_available() const noexcept { return cuda_available_; }
+    [[nodiscard]] bool dml_available() const noexcept { return dml_available_; }
+    [[nodiscard]] bool coreml_available() const noexcept { return coreml_available_; }
+    [[nodiscard]] bool gpu_available() const noexcept { return cuda_available_ || dml_available_ || coreml_available_; }
     [[nodiscard]] bool using_cuda() const noexcept;
+    [[nodiscard]] bool using_gpu() const noexcept;
+    [[nodiscard]] const std::string &active_provider() const noexcept;
     [[nodiscard]] bool migraphx_available() const noexcept { return migraphx_available_; }
     [[nodiscard]] bool model_loaded() const noexcept { return model_loaded_; }
     [[nodiscard]] const std::string &status() const noexcept { return status_; }
@@ -72,6 +78,8 @@ private:
     std::vector<std::string> providers_;
     OnnxModelMetadata metadata_;
     bool cuda_available_ = false;
+    bool dml_available_ = false;
+    bool coreml_available_ = false;
     bool migraphx_available_ = false;
     bool model_loaded_ = false;
     std::string status_;

@@ -8,20 +8,66 @@
 #include <obs-module.h>
 #include <onnxruntime_cxx_api.h>
 
+#if defined(__linux__)
 #include <dlfcn.h>
+#endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#if defined(FRACKGROUND_HAVE_DML)
+#include <dml_provider_factory.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace {
 
+#if defined(_WIN32)
+std::wstring to_ort_depth_path(const std::string &utf8)
+{
+    if (utf8.empty())
+        return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0)
+        return std::wstring(utf8.begin(), utf8.end());
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), needed);
+    return wide;
+}
+
+std::filesystem::path depth_fs_path(const std::string &utf8)
+{
+    return std::filesystem::path(to_ort_depth_path(utf8));
+}
+#else
+const std::string &to_ort_depth_path(const std::string &utf8)
+{
+    return utf8;
+}
+
+std::filesystem::path depth_fs_path(const std::string &utf8)
+{
+    return std::filesystem::path(utf8);
+}
+#endif
+
 void preload_cudnn_for_depth()
 {
+#if defined(__linux__)
     static const bool loaded = [] {
         const char *candidates[] = {"libcudnn.so.9", "libcudnn.so", "libcudnn.so.8"};
         for (const char *name : candidates) {
@@ -31,6 +77,7 @@ void preload_cudnn_for_depth()
         return false;
     }();
     (void)loaded;
+#endif
 }
 
 void box_blur_separable(const std::vector<float> &src, int w, int h, int radius, std::vector<float> &dst,
@@ -131,40 +178,81 @@ public:
     std::unique_ptr<Ort::Session> session;
     std::string input_name;
     std::string output_name;
+    std::string active_provider;
 
-    bool load_cuda(const std::string &path)
+    bool load_gpu(const std::string &path)
     {
         unload();
-        if (path.empty() || !std::filesystem::is_regular_file(path))
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::is_regular_file(depth_fs_path(path), ec))
             return false;
 
         const auto providers = Ort::GetAvailableProviders();
-        if (std::find(providers.begin(), providers.end(), "CUDAExecutionProvider") == providers.end())
+        const bool has_cuda = std::find(providers.begin(), providers.end(), "CUDAExecutionProvider") != providers.end();
+        const bool has_dml = std::find(providers.begin(), providers.end(), "DmlExecutionProvider") != providers.end();
+        const bool has_coreml =
+            std::find(providers.begin(), providers.end(), "CoreMLExecutionProvider") != providers.end();
+        if (!has_cuda && !has_dml && !has_coreml)
             return false;
 
-        try {
-            preload_cudnn_for_depth();
-            Ort::SessionOptions opts;
-            opts.SetIntraOpNumThreads(1);
-            opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-            Ort::CUDAProviderOptions cuda_opts;
-            cuda_opts.Update({
-                {"device_id", "0"},
-                {"cudnn_conv_algo_search", "HEURISTIC"},
-                {"do_copy_in_default_stream", "0"},
-            });
-            opts.AppendExecutionProvider_CUDA_V2(*cuda_opts);
+        const auto ort_path = to_ort_depth_path(path);
+        std::vector<std::string> attempts;
+        if (has_cuda)
+            attempts.push_back("CUDA");
+#if defined(_WIN32) && defined(FRACKGROUND_HAVE_DML)
+        if (has_dml)
+            attempts.push_back("DirectML");
+#endif
+#if defined(__APPLE__)
+        if (has_coreml)
+            attempts.push_back("CoreML");
+#endif
 
-            session = std::make_unique<Ort::Session>(env, path.c_str(), opts);
-            Ort::AllocatorWithDefaultOptions alloc;
-            input_name = session->GetInputNameAllocated(0, alloc).get();
-            output_name = session->GetOutputNameAllocated(0, alloc).get();
-            return true;
-        } catch (const std::exception &e) {
-            blog(LOG_WARNING, "[frackground] 3D depth model failed to load on CUDA: %s", e.what());
-            unload();
-            return false;
+        for (const auto &prov : attempts) {
+            try {
+                Ort::SessionOptions opts;
+                opts.SetIntraOpNumThreads(1);
+                opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+                if (prov == "CUDA") {
+                    preload_cudnn_for_depth();
+                    Ort::CUDAProviderOptions cuda_opts;
+                    cuda_opts.Update({
+                        {"device_id", "0"},
+                        {"cudnn_conv_algo_search", "HEURISTIC"},
+                        {"do_copy_in_default_stream", "0"},
+                    });
+                    opts.AppendExecutionProvider_CUDA_V2(*cuda_opts);
+                }
+#if defined(_WIN32) && defined(FRACKGROUND_HAVE_DML)
+                else if (prov == "DirectML") {
+                    opts.DisableMemPattern();
+                    opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+                    Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(opts, 0));
+                }
+#endif
+#if defined(__APPLE__)
+                else if (prov == "CoreML") {
+                    std::unordered_map<std::string, std::string> coreml_opts{
+                        {"ModelFormat", "MLProgram"},
+                        {"MLComputeUnits", "ALL"},
+                        {"RequireStaticInputShapes", "1"},
+                    };
+                    opts.AppendExecutionProvider("CoreML", coreml_opts);
+                }
+#endif
+
+                session = std::make_unique<Ort::Session>(env, ort_path.c_str(), opts);
+                Ort::AllocatorWithDefaultOptions alloc;
+                input_name = session->GetInputNameAllocated(0, alloc).get();
+                output_name = session->GetOutputNameAllocated(0, alloc).get();
+                active_provider = prov;
+                return true;
+            } catch (const std::exception &e) {
+                blog(LOG_WARNING, "[frackground] 3D depth model failed to load on %s: %s", prov.c_str(), e.what());
+                unload();
+            }
         }
+        return false;
     }
 
     void unload()
@@ -172,6 +260,7 @@ public:
         session.reset();
         input_name.clear();
         output_name.clear();
+        active_provider.clear();
     }
 
     bool infer(const std::vector<float> &chw, int w, int h, std::vector<float> &depth_out)
@@ -380,9 +469,10 @@ void DepthWorker::run()
         if (do_reconf) {
             bool ok = false;
             if (enabled && !model_path.empty()) {
-                ok = session_->load_cuda(model_path);
+                ok = session_->load_gpu(model_path);
                 if (ok)
-                    blog(LOG_INFO, "[frackground] 3D depth relighting ready on CUDA (%dx%d)", kDepthWidth, kDepthHeight);
+                    blog(LOG_INFO, "[frackground] 3D depth relighting ready on %s (%dx%d)",
+                         session_->active_provider.c_str(), kDepthWidth, kDepthHeight);
             } else {
                 session_->unload();
             }

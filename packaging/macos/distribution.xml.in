@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Frackground for OBS Studio (@VERSION@)</title>
+  <organization>com.infectedresearch</organization>
+  <domains enable_localSystem="true"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <license file="LICENSE" mime-type="text/plain"/>
+  <choices-outline>
+    <line choice="default">
+      <line choice="com.infectedresearch.frackground"/>
+    </line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="com.infectedresearch.frackground" visible="false">
+    <pkg-ref id="com.infectedresearch.frackground"/>
+  </choice>
+  <pkg-ref id="com.infectedresearch.frackground" version="@VERSION@" onConclusion="none">frackground-component.pkg</pkg-ref>
+</installer-gui-script>

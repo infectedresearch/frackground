@@ -13,11 +13,43 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include(GNUInstallDirs)
-find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 
-pkg_check_modules(LIBOBS REQUIRED libobs)
-find_library(ONNXRUNTIME_LIBRARY REQUIRED NAMES onnxruntime)
+# Optional explicit SDK paths for cross-platform CI builds (Windows / macOS)
+set(FRACKGROUND_OBS_INCLUDE_DIR "" CACHE PATH "Path to libobs headers")
+set(FRACKGROUND_OBS_LIB "" CACHE FILEPATH "Path to libobs import lib or framework binary")
+set(FRACKGROUND_ORT_INCLUDE_DIR "" CACHE PATH "Path to ONNX Runtime headers")
+set(FRACKGROUND_ORT_LIB "" CACHE FILEPATH "Path to ONNX Runtime library")
+
+if(FRACKGROUND_OBS_INCLUDE_DIR AND FRACKGROUND_OBS_LIB)
+  set(OBS_INCLUDE_DIRS "${FRACKGROUND_OBS_INCLUDE_DIR}")
+  set(OBS_LINK_LIBS "${FRACKGROUND_OBS_LIB}")
+  set(OBS_LINK_DIRS "")
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LIBOBS REQUIRED libobs)
+  set(OBS_INCLUDE_DIRS /usr/include/obs ${LIBOBS_INCLUDE_DIRS})
+  set(OBS_LINK_LIBS ${LIBOBS_LIBRARIES})
+  set(OBS_LINK_DIRS ${LIBOBS_LIBRARY_DIRS})
+endif()
+
+if(FRACKGROUND_ORT_INCLUDE_DIR AND FRACKGROUND_ORT_LIB)
+  set(ORT_INCLUDE_DIRS "${FRACKGROUND_ORT_INCLUDE_DIR}")
+  set(ORT_LINK_LIB "${FRACKGROUND_ORT_LIB}")
+else()
+  find_library(ONNXRUNTIME_LIBRARY REQUIRED NAMES onnxruntime)
+  set(ORT_INCLUDE_DIRS /usr/include/onnxruntime)
+  set(ORT_LINK_LIB ${ONNXRUNTIME_LIBRARY})
+endif()
+
+set(FRACKGROUND_HAVE_DML OFF)
+if(WIN32)
+  foreach(_dir IN LISTS ORT_INCLUDE_DIRS)
+    if(EXISTS "${_dir}/dml_provider_factory.h")
+      set(FRACKGROUND_HAVE_DML ON)
+    endif()
+  endforeach()
+endif()
 
 add_library(frackground MODULE
   src/depth_worker.cpp
@@ -28,47 +60,79 @@ add_library(frackground MODULE
   src/plugin.cpp
 )
 
-target_compile_options(frackground PRIVATE -Wall -Wextra)
+if(MSVC)
+  target_compile_options(frackground PRIVATE /W3 /EHsc /utf-8 /bigobj)
+else()
+  target_compile_options(frackground PRIVATE -Wall -Wextra)
+endif()
+
+if(FRACKGROUND_HAVE_DML)
+  target_compile_definitions(frackground PRIVATE FRACKGROUND_HAVE_DML=1)
+endif()
+
 target_include_directories(frackground PRIVATE
-  /usr/include/obs
-  /usr/include/onnxruntime
-  ${LIBOBS_INCLUDE_DIRS}
+  ${OBS_INCLUDE_DIRS}
+  ${ORT_INCLUDE_DIRS}
 )
-target_link_directories(frackground PRIVATE ${LIBOBS_LIBRARY_DIRS})
-target_link_libraries(frackground PRIVATE ${LIBOBS_LIBRARIES} ${ONNXRUNTIME_LIBRARY} Threads::Threads)
+if(OBS_LINK_DIRS)
+  target_link_directories(frackground PRIVATE ${OBS_LINK_DIRS})
+endif()
+target_link_libraries(frackground PRIVATE ${OBS_LINK_LIBS} ${ORT_LINK_LIB} Threads::Threads)
 
 set_target_properties(frackground PROPERTIES
   PREFIX ""
   OUTPUT_NAME "frackground"
 )
 
-install(TARGETS frackground
-  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/obs-plugins"
-)
+if(APPLE)
+  set_target_properties(frackground PROPERTIES
+    SUFFIX ""
+    BUILD_RPATH "@loader_path/../Frameworks;@executable_path/../Frameworks"
+    INSTALL_RPATH "@loader_path/../Frameworks;@executable_path/../Frameworks"
+  )
+endif()
 
-install(DIRECTORY data/
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
-)
-
-install(FILES models/rvm_mobilenetv3_fp16.onnx
-  OPTIONAL
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
-)
-
-install(FILES models/rvm_resnet50_fp16.onnx
-  OPTIONAL
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
-)
-
-install(FILES models/dav2_small_fp16.onnx
-  OPTIONAL
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
-)
-
-install(FILES models/MaskRCNN-12-int8.onnx
-  OPTIONAL
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
-)
+if(WIN32)
+  install(TARGETS frackground
+    RUNTIME DESTINATION "bin/64bit"
+    LIBRARY DESTINATION "bin/64bit"
+  )
+  install(DIRECTORY data/
+    DESTINATION "data"
+  )
+  foreach(_model rvm_mobilenetv3_fp16.onnx rvm_resnet50_fp16.onnx dav2_small_fp16.onnx MaskRCNN-12-int8.onnx)
+    install(FILES "models/${_model}"
+      OPTIONAL
+      DESTINATION "data"
+    )
+  endforeach()
+elseif(APPLE)
+  install(TARGETS frackground
+    LIBRARY DESTINATION "frackground.plugin/Contents/MacOS"
+  )
+  install(DIRECTORY data/
+    DESTINATION "frackground.plugin/Contents/Resources"
+  )
+  foreach(_model rvm_mobilenetv3_fp16.onnx rvm_resnet50_fp16.onnx dav2_small_fp16.onnx MaskRCNN-12-int8.onnx)
+    install(FILES "models/${_model}"
+      OPTIONAL
+      DESTINATION "frackground.plugin/Contents/Resources"
+    )
+  endforeach()
+else()
+  install(TARGETS frackground
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/obs-plugins"
+  )
+  install(DIRECTORY data/
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
+  )
+  foreach(_model rvm_mobilenetv3_fp16.onnx rvm_resnet50_fp16.onnx dav2_small_fp16.onnx MaskRCNN-12-int8.onnx)
+    install(FILES "models/${_model}"
+      OPTIONAL
+      DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/frackground"
+    )
+  endforeach()
+endif()
 
 add_executable(frackground-probe
   tools/probe_model.cpp
@@ -77,9 +141,18 @@ add_executable(frackground-probe
   src/onnx_backend.cpp
 )
 
-target_compile_options(frackground-probe PRIVATE -Wall -Wextra)
+if(MSVC)
+  target_compile_options(frackground-probe PRIVATE /W3 /EHsc /utf-8)
+else()
+  target_compile_options(frackground-probe PRIVATE -Wall -Wextra)
+endif()
+
+if(FRACKGROUND_HAVE_DML)
+  target_compile_definitions(frackground-probe PRIVATE FRACKGROUND_HAVE_DML=1)
+endif()
+
 target_include_directories(frackground-probe PRIVATE
-  /usr/include/onnxruntime
+  ${ORT_INCLUDE_DIRS}
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(frackground-probe PRIVATE ${ONNXRUNTIME_LIBRARY} Threads::Threads)
+target_link_libraries(frackground-probe PRIVATE ${ORT_LINK_LIB} Threads::Threads)

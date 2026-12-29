@@ -8,7 +8,22 @@
 
 #include <onnxruntime_cxx_api.h>
 
+#if defined(__linux__)
 #include <dlfcn.h>
+#endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#if defined(FRACKGROUND_HAVE_DML)
+#include <dml_provider_factory.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <array>
@@ -17,8 +32,38 @@
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 
 namespace {
+
+#if defined(_WIN32)
+std::wstring to_ort_path(const std::string &utf8)
+{
+    if (utf8.empty())
+        return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0)
+        return std::wstring(utf8.begin(), utf8.end());
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), needed);
+    return wide;
+}
+
+std::filesystem::path fs_path_from_utf8(const std::string &utf8)
+{
+    return std::filesystem::path(to_ort_path(utf8));
+}
+#else
+const std::string &to_ort_path(const std::string &utf8)
+{
+    return utf8;
+}
+
+std::filesystem::path fs_path_from_utf8(const std::string &utf8)
+{
+    return std::filesystem::path(utf8);
+}
+#endif
 
 std::string shape_to_string(const std::vector<int64_t> &shape)
 {
@@ -89,6 +134,7 @@ OnnxModelMetadata collect_metadata(const Ort::Session &session)
 // into the global symbol scope first lets those symbols resolve.
 void preload_cudnn_symbols()
 {
+#if defined(__linux__)
     static const bool loaded = [] {
         const char *candidates[] = {"libcudnn.so.9", "libcudnn.so", "libcudnn.so.8"};
         for (const char *name : candidates) {
@@ -98,6 +144,7 @@ void preload_cudnn_symbols()
         return false;
     }();
     (void)loaded;
+#endif
 }
 
 const OnnxTensorInfo *find_tensor(const std::vector<OnnxTensorInfo> &tensors, const std::string &name)
@@ -255,6 +302,8 @@ public:
     std::vector<uint16_t> src_fp16_bits;
     uint16_t rec_zero[4] = {0, 0, 0, 0};
     bool use_cuda = false;
+    bool use_gpu = false;
+    std::string active_provider = "CPU";
     std::array<std::vector<float>, 4> rec_fp32;
     std::array<std::vector<Ort::Float16_t>, 4> rec_fp16;
     std::array<std::vector<int64_t>, 4> rec_shapes;
@@ -373,10 +422,19 @@ OnnxBackend::OnnxBackend()
 {
     providers_ = Ort::GetAvailableProviders();
     cuda_available_ = std::find(providers_.begin(), providers_.end(), "CUDAExecutionProvider") != providers_.end();
+    dml_available_ = std::find(providers_.begin(), providers_.end(), "DmlExecutionProvider") != providers_.end();
+    coreml_available_ = std::find(providers_.begin(), providers_.end(), "CoreMLExecutionProvider") != providers_.end();
     migraphx_available_ = std::find(providers_.begin(), providers_.end(), "MIGraphXExecutionProvider") != providers_.end();
-    status_ = cuda_available_ ? "ONNX Runtime ready; CUDA provider available"
-                              : (migraphx_available_ ? "ONNX Runtime ready; MIGraphX provider available"
-                                                     : "ONNX Runtime ready; GPU provider unavailable");
+    if (cuda_available_)
+        status_ = "ONNX Runtime ready; CUDA provider available";
+    else if (dml_available_)
+        status_ = "ONNX Runtime ready; DirectML provider available";
+    else if (coreml_available_)
+        status_ = "ONNX Runtime ready; CoreML provider available";
+    else if (migraphx_available_)
+        status_ = "ONNX Runtime ready; MIGraphX provider available";
+    else
+        status_ = "ONNX Runtime ready; GPU provider unavailable";
 }
 
 OnnxBackend::~OnnxBackend() = default;
@@ -384,6 +442,17 @@ OnnxBackend::~OnnxBackend() = default;
 bool OnnxBackend::using_cuda() const noexcept
 {
     return impl_ && impl_->use_cuda;
+}
+
+bool OnnxBackend::using_gpu() const noexcept
+{
+    return impl_ && impl_->use_gpu;
+}
+
+const std::string &OnnxBackend::active_provider() const noexcept
+{
+    static const std::string kCpu = "CPU";
+    return impl_ ? impl_->active_provider : kCpu;
 }
 
 bool OnnxBackend::load_model(const std::string &model_path, bool prefer_cuda)
@@ -395,7 +464,8 @@ bool OnnxBackend::load_model(const std::string &model_path, bool prefer_cuda)
         return false;
     }
 
-    if (!std::filesystem::is_regular_file(model_path)) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(fs_path_from_utf8(model_path), ec)) {
         status_ = "Model file does not exist: " + model_path;
         return false;
     }
@@ -415,33 +485,62 @@ bool OnnxBackend::load_model(const std::string &model_path, bool prefer_cuda)
                     {"do_copy_in_default_stream", "0"},
                 });
                 options.AppendExecutionProvider_CUDA_V2(*cuda_options);
-            } else if (provider == "MIGraphX") {
+            }
+#if defined(_WIN32) && defined(FRACKGROUND_HAVE_DML)
+            else if (provider == "DirectML") {
+                options.DisableMemPattern();
+                options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+                Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options, 0));
+            }
+#endif
+#if defined(__APPLE__)
+            else if (provider == "CoreML") {
+                std::unordered_map<std::string, std::string> coreml_options{
+                    {"ModelFormat", "MLProgram"},
+                    {"MLComputeUnits", "ALL"},
+                    {"RequireStaticInputShapes", "0"},
+                };
+                options.AppendExecutionProvider("CoreML", coreml_options);
+            }
+#endif
+#if defined(__linux__)
+            else if (provider == "MIGraphX") {
                 OrtMIGraphXProviderOptions migraphx_options = {};
                 migraphx_options.device_id = 0;
                 migraphx_options.migraphx_fp16_enable = 1;
                 migraphx_options.migraphx_mem_limit = std::numeric_limits<size_t>::max();
                 options.AppendExecutionProvider_MIGraphX(migraphx_options);
             }
+#endif
 
             return options;
         };
 
         std::vector<std::string> provider_attempts;
         if (prefer_cuda) {
-            if (cuda_available_) {
+            if (cuda_available_)
                 provider_attempts.push_back("CUDA");
-            } else {
-                status_ = "CUDA requested but CUDAExecutionProvider is unavailable; falling back to CPU";
+#if defined(_WIN32) && defined(FRACKGROUND_HAVE_DML)
+            if (dml_available_)
+                provider_attempts.push_back("DirectML");
+#endif
+#if defined(__APPLE__)
+            if (coreml_available_)
+                provider_attempts.push_back("CoreML");
+#endif
+            if (provider_attempts.empty()) {
+                status_ = "GPU acceleration requested but no GPU execution provider is available; falling back to CPU";
             }
         }
         provider_attempts.push_back("CPU");
 
+        const auto ort_model_path = to_ort_path(model_path);
         std::string provider_used;
         std::string provider_error;
         for (const auto &provider : provider_attempts) {
             try {
                 Ort::SessionOptions options = create_options(provider == "CPU" ? "" : provider);
-                impl_->session = std::make_unique<Ort::Session>(impl_->env, model_path.c_str(), options);
+                impl_->session = std::make_unique<Ort::Session>(impl_->env, ort_model_path.c_str(), options);
                 provider_used = provider;
                 break;
             } catch (const std::exception &error) {
@@ -456,6 +555,8 @@ bool OnnxBackend::load_model(const std::string &model_path, bool prefer_cuda)
         }
 
         impl_->use_cuda = provider_used == "CUDA";
+        impl_->use_gpu = provider_used == "CUDA" || provider_used == "DirectML" || provider_used == "CoreML";
+        impl_->active_provider = provider_used;
         impl_->binding.reset();
         impl_->bound_outputs.clear();
         impl_->bound_pha_index = -1;
@@ -507,6 +608,39 @@ bool OnnxBackend::run_maskrcnn_smoke_test(int width, int height, int target_clas
     MatteFrameResult result;
     return run_maskrcnn_frame(rgb, width, height, target_class, score_threshold, mask_threshold, expand_pixels, result,
                               error);
+}
+
+bool OnnxBackend::run_depth_smoke_test(int width, int height, std::string &error)
+{
+    error.clear();
+    if (!impl_->session || !model_loaded_ || metadata_.inputs.empty() || metadata_.outputs.empty()) {
+        error = "No depth model loaded";
+        return false;
+    }
+    try {
+        Ort::MemoryInfo cpu_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        const std::array<int64_t, 4> shape{1, 3, height, width};
+        std::vector<float> chw(static_cast<size_t>(3) * static_cast<size_t>(width) * static_cast<size_t>(height), 0.1f);
+        Ort::Value input_val = Ort::Value::CreateTensor<float>(
+            cpu_info, chw.data(), chw.size(), shape.data(), shape.size());
+        const char *in_names[] = {metadata_.inputs[0].name.c_str()};
+        const char *out_names[] = {metadata_.outputs[0].name.c_str()};
+        auto outputs = impl_->session->Run(Ort::RunOptions{nullptr}, in_names, &input_val, 1, out_names, 1);
+        if (outputs.empty()) {
+            error = "Depth model returned no outputs";
+            return false;
+        }
+        auto info = outputs[0].GetTensorTypeAndShapeInfo();
+        const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height);
+        if (info.GetElementCount() != expected) {
+            error = "Depth output element count mismatch";
+            return false;
+        }
+        return true;
+    } catch (const std::exception &ex) {
+        error = ex.what();
+        return false;
+    }
 }
 
 void OnnxBackend::reset_rvm_state()
@@ -679,13 +813,76 @@ bool OnnxBackend::run_rvm_frame_fp16(const std::vector<uint16_t> &rgb_chw_fp16, 
         return false;
     }
 
-    if (!impl_->use_cuda) {
-        std::vector<float> rgb(expected_values);
-        convert_f16_to_f32(rgb_chw_fp16.data(), rgb.data(), expected_values);
-        return run_rvm_frame(rgb, width, height, downsample_ratio, result, error);
+    if (impl_->use_cuda)
+        return impl_->run_rvm_bound(rgb_chw_fp16.data(), expected_values, width, height, downsample_ratio, result, error);
+
+    const OnnxTensorInfo *src_info = find_tensor(metadata_.inputs, "src");
+    if (src_info && src_info->element_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        try {
+            Ort::MemoryInfo memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+            const std::array<int64_t, 4> src_shape{1, 3, height, width};
+            const std::array<int64_t, 4> initial_rec_shape{1, 1, 1, 1};
+            const std::array<int64_t, 1> ratio_shape{1};
+            float downsample = downsample_ratio;
+
+            std::vector<const char *> input_names{"src", "r1i", "r2i", "r3i", "r4i", "downsample_ratio"};
+            std::vector<const char *> output_names;
+            output_names.reserve(metadata_.outputs.size());
+            for (const auto &output : metadata_.outputs)
+                output_names.push_back(output.name.c_str());
+
+            std::vector<Ort::Value> inputs;
+            inputs.reserve(input_names.size());
+            inputs.push_back(Ort::Value::CreateTensor(memory_info, const_cast<uint16_t *>(rgb_chw_fp16.data()),
+                                                      expected_values * sizeof(uint16_t), src_shape.data(),
+                                                      src_shape.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+            for (size_t i = 0; i < impl_->rec_fp16.size(); ++i) {
+                if (impl_->rec_fp16[i].empty()) {
+                    impl_->rec_fp16[i] = {Ort::Float16_t{0.0f}};
+                    impl_->rec_shapes[i] = {initial_rec_shape.begin(), initial_rec_shape.end()};
+                }
+                inputs.push_back(Ort::Value::CreateTensor<Ort::Float16_t>(
+                    memory_info, impl_->rec_fp16[i].data(), impl_->rec_fp16[i].size(), impl_->rec_shapes[i].data(),
+                    impl_->rec_shapes[i].size()));
+            }
+            inputs.push_back(Ort::Value::CreateTensor<float>(memory_info, &downsample, 1, ratio_shape.data(), 1));
+
+            std::vector<Ort::Value> outputs = impl_->session->Run(Ort::RunOptions{nullptr}, input_names.data(),
+                                                                  inputs.data(), inputs.size(), output_names.data(),
+                                                                  output_names.size());
+            if (outputs.size() < 6) {
+                error = "RVM inference returned fewer outputs than expected";
+                return false;
+            }
+            auto alpha_info = outputs[1].GetTensorTypeAndShapeInfo();
+            const auto alpha_shape = alpha_info.GetShape();
+            if (alpha_shape.size() != 4 || alpha_shape[2] <= 0 || alpha_shape[3] <= 0) {
+                error = "RVM alpha output has unexpected shape";
+                return false;
+            }
+            result.width = static_cast<int>(alpha_shape[3]);
+            result.height = static_cast<int>(alpha_shape[2]);
+            result.alpha_u8.resize(static_cast<size_t>(result.width) * static_cast<size_t>(result.height));
+            result.is_rgba = false;
+            const auto *alpha = outputs[1].GetTensorData<Ort::Float16_t>();
+            pack_pha_f16_to_u8(reinterpret_cast<const uint16_t *>(alpha), result.width, result.height,
+                               result.alpha_u8.data());
+            for (size_t i = 0; i < impl_->rec_fp16.size(); ++i) {
+                auto rec_info = outputs[i + 2].GetTensorTypeAndShapeInfo();
+                impl_->rec_shapes[i] = rec_info.GetShape();
+                const auto *rec = outputs[i + 2].GetTensorData<Ort::Float16_t>();
+                impl_->rec_fp16[i].assign(rec, rec + rec_info.GetElementCount());
+            }
+            return true;
+        } catch (const std::exception &exception) {
+            error = exception.what();
+            return false;
+        }
     }
 
-    return impl_->run_rvm_bound(rgb_chw_fp16.data(), expected_values, width, height, downsample_ratio, result, error);
+    std::vector<float> rgb(expected_values);
+    convert_f16_to_f32(rgb_chw_fp16.data(), rgb.data(), expected_values);
+    return run_rvm_frame(rgb, width, height, downsample_ratio, result, error);
 }
 
 bool OnnxBackend::run_fcn_frame(const std::vector<float> &rgb_chw, int width, int height, int target_class,

@@ -8,7 +8,8 @@
 #include <thread>
 #include <vector>
 
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#define FRACKGROUND_USE_GNU_F16C 1
 #include <immintrin.h>
 #endif
 
@@ -16,7 +17,7 @@ namespace {
 
 bool cpu_has_f16c()
 {
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(FRACKGROUND_USE_GNU_F16C)
     static const bool has = __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx");
     return has;
 #else
@@ -59,7 +60,7 @@ float f16_to_f32_soft(uint16_t h)
     return bits.f;
 }
 
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(FRACKGROUND_USE_GNU_F16C)
 __attribute__((target("avx,f16c"))) void f32_to_f16_hw(const float *src, uint16_t *dst, size_t count)
 {
     size_t i = 0;
@@ -85,7 +86,7 @@ __attribute__((target("avx,f16c"))) void f16_to_f32_hw(const uint16_t *src, floa
 
 void convert_f32_to_f16_serial(const float *src, uint16_t *dst, size_t count)
 {
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(FRACKGROUND_USE_GNU_F16C)
     if (cpu_has_f16c()) {
         f32_to_f16_hw(src, dst, count);
         return;
@@ -97,7 +98,7 @@ void convert_f32_to_f16_serial(const float *src, uint16_t *dst, size_t count)
 
 void convert_f16_to_f32_serial(const uint16_t *src, float *dst, size_t count)
 {
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(FRACKGROUND_USE_GNU_F16C)
     if (cpu_has_f16c()) {
         f16_to_f32_hw(src, dst, count);
         return;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version="${1:-v0.1.0-alpha.5}"
+version="${1:-v0.1.0-alpha.6}"
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 build_dir="${repo_root}/build-release"
 dist_dir="${repo_root}/dist"

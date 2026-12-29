@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version="${1:-v0.1.0-alpha.5}"
+version="${1:-v0.1.0-alpha.6}"
 src_dir="${2:-${HOME}/Pictures/frackground-backgrounds}"
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 dist_dir="${repo_root}/dist"

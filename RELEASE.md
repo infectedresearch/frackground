@@ -1,5 +1,24 @@
 # Release Notes
 
+## v0.1.0-alpha.6
+
+Cross-platform alpha installers for **Windows x64 (DirectML)** and **macOS Apple Silicon (CoreML)** alongside **Linux x86_64 (CUDA)** and the **Optical f/1.8 Background Pack**.
+
+### Windows x64 Installer (`frackground-v0.1.0-alpha.6-windows-x64-installer.exe`)
+- Native Inno Setup `.exe` installer targeting OBS Studio's official `%ProgramData%\obs-studio\plugins\frackground\` directory (with built-in uninstaller and automatic OBS-running check).
+- Bundles `Microsoft.ML.OnnxRuntime.DirectML` (`onnxruntime.dll` + `DirectML.dll`) so GPU acceleration works automatically on **NVIDIA, AMD, and Intel GPUs** with no CUDA install required.
+- Full 3D PBR relighting, live 3D shadows, and GPU wall-plate hair solver verified end-to-end against Microsoft's `fxc.exe` D3D11 HLSL compiler and real `libobs-d3d11`.
+
+### macOS Apple Silicon Installer (`frackground-v0.1.0-alpha.6-macos-arm64.pkg`)
+- Native macOS `.pkg` installer deploying `frackground.plugin` into `/Library/Application Support/obs-studio/plugins/` with bundled `libonnxruntime` (`@loader_path/../Frameworks`) and ad-hoc Apple Silicon code signature.
+- Uses **CoreML (`MLProgram`)** for both RVM human matting and Depth-Anything-V2 3D relighting, verified end-to-end inside real `OBS.app` (`libobs`) on Apple Silicon.
+- *Alpha unsigned note*: Because the `.pkg` is not yet Apple-notarized, macOS users can right-click → **Open** (or **System Settings → Privacy & Security → Open Anyway**) to run the installer.
+
+### Cross-Platform & CI Verification
+- Direct FP16 tensor path on DirectML/CoreML avoiding unnecessary `f16 → f32 → f16` round-trips.
+- UTF-8 → UTF-16 Windows path handling for ONNX model loading and Windows `nvml.dll` GPU load reporting.
+- Automated GitHub Actions CI building, running the actual `.exe`/`.pkg` installers, and passing live `libobs` E2E tests on every release.
+
 ## v0.1.0-alpha.5
 
 Real-time 3D PBR spatial relighting, live 3D shadows, zero-NN GPU wall-plate hair solver, 0-skip frame pacing, and companion f/1.8 background pack.
@@ -65,7 +84,7 @@ Rename primary resource identity to Frackground for OBS Forum policy compliance.
 Extract the release archive into your home directory:
 
 ```sh
-tar -xzf frackground-v0.1.0-alpha.5-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+tar -xzf frackground-v0.1.0-alpha.6-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 ```
 
 Then restart OBS and add `Frackground Background Removal` as a filter on a video source.

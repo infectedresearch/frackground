@@ -23,9 +23,11 @@ sed \
   "${repo_root}/packaging/macos/Info.plist.in" \
   > "${plugin_bundle}/Contents/Info.plist"
 
-# Bundle ONNX Runtime dylib inside Contents/Frameworks
+# Bundle only the versioned ONNX Runtime dylib + SONAME symlink (avoid duplicating 47MB unversioned copy)
 mkdir -p "${plugin_bundle}/Contents/Frameworks"
-cp -a "${ort_lib_dir}"/libonnxruntime*.dylib "${plugin_bundle}/Contents/Frameworks/"
+for f in "${ort_lib_dir}"/libonnxruntime.*.dylib; do
+  cp -a "${f}" "${plugin_bundle}/Contents/Frameworks/"
+done
 
 # Bundle docs inside Resources
 install -m 0644 \

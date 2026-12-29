@@ -272,11 +272,20 @@ jobs:
 
           cp build-macos/frackground-e2e deps/OBS.app/Contents/MacOS/frackground-e2e
           codesign --force --sign - deps/OBS.app/Contents/MacOS/frackground-e2e
+          ls -la deps/OBS.app/Contents/Frameworks/ | grep -i obs || true
+          if [[ -e "deps/OBS.app/Contents/Frameworks/libobs-opengl.framework/Versions/A/libobs-opengl" ]]; then
+            GFX_MOD="../Frameworks/libobs-opengl.framework/Versions/A/libobs-opengl"
+          elif [[ -e "deps/OBS.app/Contents/Frameworks/libobs-opengl.dylib" ]]; then
+            GFX_MOD="libobs-opengl.dylib"
+          else
+            GFX_MOD="libobs-opengl.1.dylib"
+          fi
+          echo "Using OBS macOS graphics module: ${GFX_MOD}"
           (cd deps/OBS.app/Contents/MacOS && \
             ./frackground-e2e \
               "${installed}/Contents/MacOS/frackground" \
               "${installed}/Contents/Resources" \
-              libobs-metal)
+              "${GFX_MOD}")
 
       - name: Upload macOS .pkg installer artifact
         uses: actions/upload-artifact@v4

@@ -100,15 +100,15 @@ jobs:
           curl.exe -fsSL -o models\dav2_small_fp16.onnx "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx"
           curl.exe -fsSL -o models\MaskRCNN-12-int8.onnx "https://github.com/onnx/models/raw/main/validated/vision/object_detection_segmentation/mask-rcnn/model/MaskRCNN-12-int8.onnx"
 
-      - name: Configure and build with CMake (MSVC Release)
+      - name: Configure and build with CMake (MSVC Ninja Release)
         run: |
           $root = (Get-Location).Path
-          cmake -S . -B build-win64 -G "Visual Studio 17 2022" -A x64 `
+          cmake -S . -B build-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DFRACKGROUND_OBS_INCLUDE_DIR="$root\deps\obs-src\libobs" `
             -DFRACKGROUND_OBS_LIB="$root\deps\obs\obs.lib" `
             -DFRACKGROUND_ORT_INCLUDE_DIR="$root\deps\ort-dml\build\native\include" `
             -DFRACKGROUND_ORT_LIB="$root\deps\ort-dml\runtimes\win-x64\native\onnxruntime.lib"
-          cmake --build build-win64 --config Release --parallel
+          cmake --build build-win64 --parallel
 
       - name: Validate D3D11 HLSL shader with Microsoft fxc.exe
         run: |
@@ -116,13 +116,13 @@ jobs:
 
       - name: Verify DLL dependencies and run ONNX model probes
         run: |
-          dumpbin /dependents build-win64\Release\frackground.dll
-          Copy-Item deps\ort-dml\runtimes\win-x64\native\onnxruntime.dll build-win64\Release\
-          Copy-Item deps\directml\bin\x64-win\DirectML.dll build-win64\Release\
-          .\build-win64\Release\frackground-probe.exe models\rvm_mobilenetv3_fp16.onnx
-          .\build-win64\Release\frackground-probe.exe models\rvm_resnet50_fp16.onnx
-          .\build-win64\Release\frackground-probe.exe models\dav2_small_fp16.onnx depth
-          .\build-win64\Release\frackground-probe.exe models\MaskRCNN-12-int8.onnx maskrcnn cpu
+          dumpbin /dependents build-win64\frackground.dll
+          Copy-Item deps\ort-dml\runtimes\win-x64\native\onnxruntime.dll build-win64\
+          Copy-Item deps\directml\bin\x64-win\DirectML.dll build-win64\
+          .\build-win64\frackground-probe.exe models\rvm_mobilenetv3_fp16.onnx
+          .\build-win64\frackground-probe.exe models\rvm_resnet50_fp16.onnx
+          .\build-win64\frackground-probe.exe models\dav2_small_fp16.onnx depth
+          .\build-win64\frackground-probe.exe models\MaskRCNN-12-int8.onnx maskrcnn cpu
 
       - name: Stage plugin and build Inno Setup installer (.exe)
         run: |
@@ -130,7 +130,7 @@ jobs:
           $cleanVer = "${{ steps.meta.outputs.clean_version }}"
           $stage = "dist\win64-stage"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          cmake --install build-win64 --config Release --prefix $stage
+          cmake --install build-win64 --prefix $stage
           Copy-Item deps\ort-dml\runtimes\win-x64\native\onnxruntime.dll "$stage\bin\64bit\"
           Copy-Item deps\directml\bin\x64-win\DirectML.dll "$stage\bin\64bit\"
           Copy-Item README.md, RELEASE.md, LICENSE, THIRD_PARTY_NOTICES.md "$stage\"
@@ -152,7 +152,7 @@ jobs:
 
   macos-arm64:
     name: macOS Apple Silicon arm64 (CoreML + .pkg Installer)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

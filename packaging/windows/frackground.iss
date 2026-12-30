@@ -20,11 +20,11 @@
 
 [Setup]
 AppId={{E59A3D61-8B1A-4D7E-A74F-9C2F5D78C104}
-AppName=Frackground for OBS Studio
+AppName=Frackground
 AppVersion={#MyAppVersion}
 AppPublisher=InfectedResearch
-AppPublisherURL=https://github.com/infectedresearch/obs-frackground
-AppSupportURL=https://github.com/infectedresearch/obs-frackground/issues
+AppPublisherURL=https://github.com/infectedresearch/frackground
+AppSupportURL=https://github.com/infectedresearch/frackground/issues
 DefaultDirName={commonappdata}\obs-studio\plugins\frackground
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -39,7 +39,7 @@ PrivilegesRequired=admin
 CloseApplications=yes
 CloseApplicationsFilter=obs64.exe,obs32.exe
 WizardStyle=modern
-UninstallDisplayName=Frackground for OBS Studio ({#MyAppVersion})
+UninstallDisplayName=Frackground ({#MyAppVersion})
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

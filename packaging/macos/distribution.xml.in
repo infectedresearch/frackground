@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-  <title>Frackground for OBS Studio (@VERSION@)</title>
+  <title>Frackground (@VERSION@)</title>
   <organization>com.infectedresearch</organization>
   <domains enable_localSystem="true"/>
   <options customize="never" require-scripts="false" hostArchitectures="arm64"/>

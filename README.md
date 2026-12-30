@@ -45,12 +45,12 @@ This project is alpha-quality but usable for testing. Linux is the primary targe
 ## Install
 
 ### Windows (x64 Installer)
-1. Download `frackground-<version>-windows-x64-installer.exe` from the [Releases](https://github.com/infectedresearch/obs-frackground/releases) page and run it. *(For unsigned alpha builds, click **More info → Run anyway** on Windows SmartScreen.)*
+1. Download `frackground-<version>-windows-x64-installer.exe` from the [Releases](https://github.com/infectedresearch/frackground/releases) page and run it. *(For unsigned alpha builds, click **More info → Run anyway** on Windows SmartScreen.)*
 2. Restart OBS Studio, right-click your camera source → **Filters** → **`+`** → **`Frackground Background Removal`**.
 3. GPU acceleration uses **DirectML** automatically on NVIDIA, AMD, and Intel GPUs.
 
 ### macOS (Apple Silicon `.pkg` Installer)
-1. Download `frackground-<version>-macos-arm64.pkg` from the [Releases](https://github.com/infectedresearch/obs-frackground/releases) page.
+1. Download `frackground-<version>-macos-arm64.pkg` from the [Releases](https://github.com/infectedresearch/frackground/releases) page.
 2. Right-click the `.pkg` → **Open** (or allow via **System Settings → Privacy & Security → Open Anyway** for unsigned alpha builds) and complete the installer.
 3. Restart OBS Studio, right-click your camera source → **Filters** → **`+`** → **`Frackground Background Removal`**.
 4. GPU / Neural Engine acceleration uses **CoreML** automatically on Apple Silicon.

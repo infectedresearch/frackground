@@ -175,4 +175,21 @@ if(FRACKGROUND_BUILD_E2E)
       BUILD_RPATH "@executable_path;@executable_path/../Frameworks"
     )
   endif()
+
+  add_executable(frackground-webcam-qa tools/webcam_qa_matrix.cpp)
+  if(MSVC)
+    target_compile_options(frackground-webcam-qa PRIVATE /W3 /EHsc /utf-8)
+  else()
+    target_compile_options(frackground-webcam-qa PRIVATE -Wall -Wextra)
+  endif()
+  target_include_directories(frackground-webcam-qa PRIVATE ${OBS_INCLUDE_DIRS})
+  if(OBS_LINK_DIRS)
+    target_link_directories(frackground-webcam-qa PRIVATE ${OBS_LINK_DIRS})
+  endif()
+  target_link_libraries(frackground-webcam-qa PRIVATE ${OBS_LINK_LIBS} Threads::Threads)
+  if(APPLE)
+    set_target_properties(frackground-webcam-qa PROPERTIES
+      BUILD_RPATH "@executable_path;@executable_path/../Frameworks"
+    )
+  endif()
 endif()

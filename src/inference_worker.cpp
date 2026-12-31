@@ -116,6 +116,7 @@ uint64_t InferenceWorker::submit_frame(std::vector<float> rgb_chw, int width, in
         pending_is_fp16_ = false;
         pending_is_bgr3_ = false;
         pending_is_nv12_ = false;
+        pending_is_raw_ = false;
         pending_width_ = width;
         pending_height_ = height;
         pending_downsample_ratio_ = downsample_ratio;
@@ -148,6 +149,7 @@ uint64_t InferenceWorker::submit_frame_fp16(std::vector<uint16_t> rgb_chw_fp16, 
         pending_is_fp16_ = true;
         pending_is_bgr3_ = false;
         pending_is_nv12_ = false;
+        pending_is_raw_ = false;
         pending_width_ = width;
         pending_height_ = height;
         pending_downsample_ratio_ = downsample_ratio;
@@ -179,6 +181,7 @@ uint64_t InferenceWorker::submit_bgr3(std::vector<uint8_t> packed_bgr, int width
         pending_is_fp16_ = false;
         pending_is_bgr3_ = true;
         pending_is_nv12_ = false;
+        pending_is_raw_ = false;
         pending_width_ = width;
         pending_height_ = height;
         pending_downsample_ratio_ = downsample_ratio;
@@ -198,6 +201,60 @@ void InferenceWorker::acquire_nv12_buffers(std::vector<uint8_t> &y_plane, std::v
         y_plane.swap(recycled_nv12_y_);
     if (!recycled_nv12_uv_.empty())
         uv_plane.swap(recycled_nv12_uv_);
+}
+
+void InferenceWorker::acquire_raw_planes(std::array<std::vector<uint8_t>, 3> &planes)
+{
+    std::lock_guard lock(mutex_);
+    for (int i = 0; i < 3; ++i) {
+        if (!recycled_raw_planes_[i].empty() || recycled_raw_planes_[i].capacity() > 0)
+            planes[i].swap(recycled_raw_planes_[i]);
+    }
+}
+
+uint64_t InferenceWorker::submit_raw_planes(RawPixelFormat format, std::array<std::vector<uint8_t>, 3> planes,
+                                            std::array<uint32_t, 3> strides, int src_width, int src_height,
+                                            bool full_range, bool bt601, bool flip, int dst_width, int dst_height,
+                                            float downsample_ratio)
+{
+    if (format == RawPixelFormat::None || src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0 ||
+        planes[0].empty())
+        return 0;
+
+    uint64_t submit_id = 0;
+    {
+        std::lock_guard lock(mutex_);
+        if (!running_ || !loaded_)
+            return 0;
+
+        for (int i = 0; i < 3; ++i) {
+            if (pending_is_raw_ && !pending_raw_planes_[i].empty() &&
+                recycled_raw_planes_[i].capacity() < pending_raw_planes_[i].capacity()) {
+                recycled_raw_planes_[i].swap(pending_raw_planes_[i]);
+            }
+            pending_raw_planes_[i].swap(planes[i]);
+        }
+        pending_raw_strides_ = strides;
+        pending_raw_format_ = format;
+        pending_raw_src_width_ = src_width;
+        pending_raw_src_height_ = src_height;
+        pending_raw_full_range_ = full_range;
+        pending_raw_bt601_ = bt601;
+        pending_raw_flip_ = flip;
+        pending_is_raw_ = true;
+        pending_is_fp16_ = false;
+        pending_is_bgr3_ = false;
+        pending_is_nv12_ = false;
+        pending_width_ = dst_width;
+        pending_height_ = dst_height;
+        pending_downsample_ratio_ = downsample_ratio;
+        submit_id = ++next_submit_id_;
+        pending_submit_id_ = submit_id;
+        frame_pending_ = true;
+    }
+
+    condition_.notify_one();
+    return submit_id;
 }
 
 uint64_t InferenceWorker::submit_nv12(std::vector<uint8_t> y_plane, std::vector<uint8_t> uv_plane, int src_width,
@@ -234,6 +291,7 @@ uint64_t InferenceWorker::submit_nv12(std::vector<uint8_t> y_plane, std::vector<
         pending_is_fp16_ = false;
         pending_is_bgr3_ = false;
         pending_is_nv12_ = true;
+        pending_is_raw_ = false;
         pending_width_ = dst_width;
         pending_height_ = dst_height;
         pending_downsample_ratio_ = downsample_ratio;
@@ -392,6 +450,7 @@ void InferenceWorker::run()
     MatteFrameResult result;
     std::vector<uint8_t> frame_nv12_y;
     std::vector<uint8_t> frame_nv12_uv;
+    std::array<std::vector<uint8_t>, 3> frame_raw_planes;
 
     while (true) {
         std::string model_path;
@@ -403,9 +462,17 @@ void InferenceWorker::run()
         int nv12_src_height = 0;
         bool nv12_full_range = false;
         bool nv12_flip = false;
+        RawPixelFormat raw_format = RawPixelFormat::None;
+        std::array<uint32_t, 3> raw_strides{0, 0, 0};
+        int raw_src_width = 0;
+        int raw_src_height = 0;
+        bool raw_full_range = false;
+        bool raw_bt601 = false;
+        bool raw_flip = false;
         bool frame_is_fp16 = false;
         bool frame_is_bgr3 = false;
         bool frame_is_nv12 = false;
+        bool frame_is_raw = false;
         int frame_width = 0;
         int frame_height = 0;
         float downsample_ratio = 1.0f;
@@ -432,7 +499,18 @@ void InferenceWorker::run()
                 frame_is_fp16 = pending_is_fp16_;
                 frame_is_bgr3 = pending_is_bgr3_;
                 frame_is_nv12 = pending_is_nv12_;
-                if (pending_is_nv12_) {
+                frame_is_raw = pending_is_raw_;
+                if (pending_is_raw_) {
+                    for (int i = 0; i < 3; ++i)
+                        frame_raw_planes[i].swap(pending_raw_planes_[i]);
+                    raw_format = pending_raw_format_;
+                    raw_strides = pending_raw_strides_;
+                    raw_src_width = pending_raw_src_width_;
+                    raw_src_height = pending_raw_src_height_;
+                    raw_full_range = pending_raw_full_range_;
+                    raw_bt601 = pending_raw_bt601_;
+                    raw_flip = pending_raw_flip_;
+                } else if (pending_is_nv12_) {
                     frame_nv12_y.swap(pending_nv12_y_);
                     frame_nv12_uv.swap(pending_nv12_uv_);
                     nv12_src_width = pending_nv12_src_width_;
@@ -453,6 +531,7 @@ void InferenceWorker::run()
                 pending_is_fp16_ = false;
                 pending_is_bgr3_ = false;
                 pending_is_nv12_ = false;
+                pending_is_raw_ = false;
                 frame_pending_ = false;
                 should_run_frame = true;
             }
@@ -525,6 +604,23 @@ void InferenceWorker::run()
             } else if (config.model_type == ModelType::Fcn) {
                 ok = backend_.run_fcn_frame(frame, frame_width, frame_height, config.fcn_target_class,
                                            config.fcn_confidence_threshold, result, error);
+            } else if (frame_is_raw) {
+                fp16_scratch.resize(static_cast<size_t>(3 * frame_width * frame_height));
+                convert_raw_to_fp16_chw(raw_format, frame_raw_planes[0].data(), raw_strides[0],
+                                        frame_raw_planes[1].empty() ? nullptr : frame_raw_planes[1].data(),
+                                        raw_strides[1],
+                                        frame_raw_planes[2].empty() ? nullptr : frame_raw_planes[2].data(),
+                                        raw_strides[2], raw_src_width, raw_src_height, raw_full_range, raw_bt601,
+                                        raw_flip, frame_width, frame_height, fp16_scratch.data());
+                {
+                    std::lock_guard lock(mutex_);
+                    for (int i = 0; i < 3; ++i) {
+                        if (recycled_raw_planes_[i].capacity() < frame_raw_planes[i].capacity())
+                            recycled_raw_planes_[i].swap(frame_raw_planes[i]);
+                    }
+                }
+                ok = backend_.run_rvm_frame_fp16(fp16_scratch, frame_width, frame_height, downsample_ratio, result,
+                                                 error);
             } else if (frame_is_nv12) {
                 fp16_scratch.resize(static_cast<size_t>(3 * frame_width * frame_height));
                 convert_nv12_to_fp16_chw(frame_nv12_y.data(), static_cast<uint32_t>(nv12_src_width),

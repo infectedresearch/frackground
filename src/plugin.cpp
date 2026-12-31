@@ -676,16 +676,61 @@ static float clamp_channel(float value)
     return std::clamp(value, 0.0f, 1.0f);
 }
 
-static void yuv_to_rgb(float y_value, float u_value, float v_value, bool full_range, float &r, float &g, float &b)
+static bool frame_is_bt601(const obs_source_frame *frame)
+{
+    // OBS stores YUV->RGB matrix rows in frame->color_matrix[16]; entry [2] is the V->R coefficient:
+    // BT.601 partial ~1.596 / full ~1.402; BT.709 partial ~1.793 / full ~1.575.
+    const float rv = frame->color_matrix[2];
+    if (rv > 0.1f) {
+        const float thresh = frame->full_range ? 1.49f : 1.69f;
+        return rv < thresh;
+    }
+    return frame->height < 720;
+}
+
+static RawPixelFormat to_raw_pixel_format(enum video_format format)
+{
+    switch (format) {
+    case VIDEO_FORMAT_NV12:
+        return RawPixelFormat::Nv12;
+    case VIDEO_FORMAT_I420:
+    case VIDEO_FORMAT_I40A:
+        return RawPixelFormat::I420;
+    case VIDEO_FORMAT_I422:
+        return RawPixelFormat::I422;
+    case VIDEO_FORMAT_YUY2:
+        return RawPixelFormat::Yuy2;
+    case VIDEO_FORMAT_UYVY:
+        return RawPixelFormat::Uyvy;
+    case VIDEO_FORMAT_YVYU:
+        return RawPixelFormat::Yvyu;
+    case VIDEO_FORMAT_BGRA:
+    case VIDEO_FORMAT_BGRX:
+        return RawPixelFormat::Bgrx;
+    case VIDEO_FORMAT_RGBA:
+        return RawPixelFormat::Rgba;
+    default:
+        return RawPixelFormat::None;
+    }
+}
+
+static void yuv_to_rgb(float y_value, float u_value, float v_value, bool full_range, bool bt601, float &r, float &g,
+                       float &b)
 {
     const float y = full_range ? y_value : std::max(0.0f, (y_value * 255.0f - 16.0f) / 219.0f);
     const float uv_scale = full_range ? 1.0f : (255.0f / 224.0f);
     const float u = (u_value - 0.5f) * uv_scale;
     const float v = (v_value - 0.5f) * uv_scale;
 
-    r = clamp_channel(y + 1.5748f * v);
-    g = clamp_channel(y - 0.1873f * u - 0.4681f * v);
-    b = clamp_channel(y + 1.8556f * u);
+    if (bt601) {
+        r = clamp_channel(y + 1.4020f * v);
+        g = clamp_channel(y - 0.344136f * u - 0.714136f * v);
+        b = clamp_channel(y + 1.7720f * u);
+    } else {
+        r = clamp_channel(y + 1.5748f * v);
+        g = clamp_channel(y - 0.1873f * u - 0.4681f * v);
+        b = clamp_channel(y + 1.8556f * u);
+    }
 }
 
 static void sample_packed_rgb(const obs_source_frame *frame, int sx, int sy, float &r, float &g, float &b)
@@ -720,7 +765,7 @@ static void sample_nv12(const obs_source_frame *frame, int sx, int sy, float &r,
     const uint8_t u = uv_plane[uv_offset];
     const uint8_t v = uv_plane[uv_offset + 1];
     yuv_to_rgb(static_cast<float>(y) / 255.0f, static_cast<float>(u) / 255.0f, static_cast<float>(v) / 255.0f,
-               frame->full_range, r, g, b);
+               frame->full_range, frame_is_bt601(frame), r, g, b);
 }
 
 static void sample_i420(const obs_source_frame *frame, int sx, int sy, float &r, float &g, float &b)
@@ -729,7 +774,7 @@ static void sample_i420(const obs_source_frame *frame, int sx, int sy, float &r,
     const uint8_t u = frame->data[1][static_cast<size_t>(sy / 2) * frame->linesize[1] + sx / 2];
     const uint8_t v = frame->data[2][static_cast<size_t>(sy / 2) * frame->linesize[2] + sx / 2];
     yuv_to_rgb(static_cast<float>(y) / 255.0f, static_cast<float>(u) / 255.0f, static_cast<float>(v) / 255.0f,
-               frame->full_range, r, g, b);
+               frame->full_range, frame_is_bt601(frame), r, g, b);
 }
 
 static void sample_i422(const obs_source_frame *frame, int sx, int sy, float &r, float &g, float &b)
@@ -738,7 +783,7 @@ static void sample_i422(const obs_source_frame *frame, int sx, int sy, float &r,
     const uint8_t u = frame->data[1][static_cast<size_t>(sy) * frame->linesize[1] + sx / 2];
     const uint8_t v = frame->data[2][static_cast<size_t>(sy) * frame->linesize[2] + sx / 2];
     yuv_to_rgb(static_cast<float>(y) / 255.0f, static_cast<float>(u) / 255.0f, static_cast<float>(v) / 255.0f,
-               frame->full_range, r, g, b);
+               frame->full_range, frame_is_bt601(frame), r, g, b);
 }
 
 static void sample_packed_422(const obs_source_frame *frame, int sx, int sy, float &r, float &g, float &b)
@@ -763,7 +808,7 @@ static void sample_packed_422(const obs_source_frame *frame, int sx, int sy, flo
     }
 
     yuv_to_rgb(static_cast<float>(y) / 255.0f, static_cast<float>(u) / 255.0f, static_cast<float>(v) / 255.0f,
-               frame->full_range, r, g, b);
+               frame->full_range, frame_is_bt601(frame), r, g, b);
 }
 
 static void sample_frame_rgb(const obs_source_frame *frame, int sx, int sy, float &r, float &g, float &b)
@@ -1037,32 +1082,43 @@ static obs_source_frame *filter_video(void *data, obs_source_frame *frame)
     const float downsample_ratio = filter->model_config.model_type == ModelType::Rvm
                                        ? rvm_downsample_ratio_for(filter->model_config.quality_mode, output_width, output_height)
                                        : 1.0f;
+    const RawPixelFormat raw_fmt =
+        (filter->model_config.model_type == ModelType::Rvm) ? to_raw_pixel_format(frame->format) : RawPixelFormat::None;
     uint64_t submit_id = 0;
-    if (filter->model_config.model_type == ModelType::Rvm && frame->format == VIDEO_FORMAT_NV12) {
-        const size_t src_w = frame->width;
-        const size_t src_h = frame->height;
-        const size_t uv_h = (src_h + 1) / 2;
-        std::vector<uint8_t> y_plane;
-        std::vector<uint8_t> uv_plane;
-        filter->inference_worker->acquire_nv12_buffers(y_plane, uv_plane);
-        y_plane.resize(src_w * src_h);
-        uv_plane.resize(src_w * uv_h);
-        if (frame->linesize[0] == src_w) {
-            std::memcpy(y_plane.data(), frame->data[0], y_plane.size());
-        } else {
-            for (size_t y = 0; y < src_h; ++y)
-                std::memcpy(y_plane.data() + y * src_w, frame->data[0] + y * frame->linesize[0], src_w);
+    if (raw_fmt != RawPixelFormat::None) {
+        std::array<uint32_t, 3> row_bytes{0, 0, 0};
+        std::array<uint32_t, 3> row_counts{0, 0, 0};
+        if (describe_frame_planes(frame->format, frame->width, frame->height, row_bytes, row_counts)) {
+            std::array<std::vector<uint8_t>, 3> planes;
+            filter->inference_worker->acquire_raw_planes(planes);
+            bool planes_ok = true;
+            for (int p = 0; p < 3; ++p) {
+                const uint32_t rb = row_bytes[p];
+                const uint32_t rc = row_counts[p];
+                if (rb == 0 || rc == 0) {
+                    planes[p].clear();
+                    continue;
+                }
+                if (!frame->data[p] || frame->linesize[p] < rb) {
+                    planes_ok = false;
+                    break;
+                }
+                planes[p].resize(static_cast<size_t>(rb) * static_cast<size_t>(rc));
+                if (frame->linesize[p] == rb) {
+                    std::memcpy(planes[p].data(), frame->data[p], planes[p].size());
+                } else {
+                    for (uint32_t y = 0; y < rc; ++y)
+                        std::memcpy(planes[p].data() + static_cast<size_t>(y) * rb,
+                                    frame->data[p] + static_cast<size_t>(y) * frame->linesize[p], rb);
+                }
+            }
+            if (planes_ok) {
+                submit_id = filter->inference_worker->submit_raw_planes(
+                    raw_fmt, std::move(planes), row_bytes, static_cast<int>(frame->width),
+                    static_cast<int>(frame->height), frame->full_range, frame_is_bt601(frame), frame->flip,
+                    output_width, output_height, downsample_ratio);
+            }
         }
-        if (frame->linesize[1] == src_w) {
-            std::memcpy(uv_plane.data(), frame->data[1], uv_plane.size());
-        } else {
-            for (size_t y = 0; y < uv_h; ++y)
-                std::memcpy(uv_plane.data() + y * src_w, frame->data[1] + y * frame->linesize[1], src_w);
-        }
-        submit_id = filter->inference_worker->submit_nv12(std::move(y_plane), std::move(uv_plane),
-                                                          static_cast<int>(src_w), static_cast<int>(src_h),
-                                                          frame->full_range, frame->flip, output_width, output_height,
-                                                          downsample_ratio);
     } else if (filter->model_config.model_type == ModelType::Rvm && frame->format == VIDEO_FORMAT_BGR3) {
         std::vector<uint8_t> packed(static_cast<size_t>(3 * output_width * output_height));
         downsample_bgr3_packed(frame->data[0], frame->linesize[0], static_cast<int>(frame->width),

@@ -314,7 +314,7 @@ void downsample_bgr3_packed(const uint8_t *src, uint32_t linesize, int src_width
 
 void convert_nv12_to_fp16_chw(const uint8_t *y_plane, uint32_t y_stride, const uint8_t *uv_plane, uint32_t uv_stride,
                               int src_width, int src_height, bool full_range, bool flip, int dst_width, int dst_height,
-                              uint16_t *dst)
+                              uint16_t *dst, bool bt601)
 {
     const size_t plane = static_cast<size_t>(dst_width) * static_cast<size_t>(dst_height);
     const float scale_x = static_cast<float>(src_width) / static_cast<float>(dst_width);
@@ -333,6 +333,10 @@ void convert_nv12_to_fp16_chw(const uint8_t *y_plane, uint32_t y_stride, const u
     const float y_scale = full_range ? (1.0f / 255.0f) : (1.0f / 219.0f);
     const float y_bias = full_range ? 0.0f : (-16.0f / 219.0f);
     const float uv_scale = full_range ? (1.0f / 255.0f) : (1.0f / 224.0f);
+    const float k_rv = bt601 ? 1.4020f : 1.5748f;
+    const float k_gu = bt601 ? 0.344136f : 0.1873f;
+    const float k_gv = bt601 ? 0.714136f : 0.4681f;
+    const float k_bu = bt601 ? 1.7720f : 1.8556f;
 
     parallel_for_chunks(static_cast<size_t>(dst_height), 16, [&](size_t y0, size_t y1) {
         std::vector<float> row_r(static_cast<size_t>(dst_width));
@@ -352,9 +356,108 @@ void convert_nv12_to_fp16_chw(const uint8_t *y_plane, uint32_t y_stride, const u
                 const float u = (static_cast<float>(uv_row[uvx]) - 128.0f) * uv_scale;
                 const float v = (static_cast<float>(uv_row[uvx + 1]) - 128.0f) * uv_scale;
 
-                row_r[static_cast<size_t>(x)] = std::clamp(yv + 1.5748f * v, 0.0f, 1.0f);
-                row_g[static_cast<size_t>(x)] = std::clamp(yv - 0.1873f * u - 0.4681f * v, 0.0f, 1.0f);
-                row_b[static_cast<size_t>(x)] = std::clamp(yv + 1.8556f * u, 0.0f, 1.0f);
+                row_r[static_cast<size_t>(x)] = std::clamp(yv + k_rv * v, 0.0f, 1.0f);
+                row_g[static_cast<size_t>(x)] = std::clamp(yv - k_gu * u - k_gv * v, 0.0f, 1.0f);
+                row_b[static_cast<size_t>(x)] = std::clamp(yv + k_bu * u, 0.0f, 1.0f);
+            }
+
+            const size_t row_off = y * static_cast<size_t>(dst_width);
+            convert_f32_to_f16_serial(row_r.data(), dst + row_off, static_cast<size_t>(dst_width));
+            convert_f32_to_f16_serial(row_g.data(), dst + plane + row_off, static_cast<size_t>(dst_width));
+            convert_f32_to_f16_serial(row_b.data(), dst + plane * 2 + row_off, static_cast<size_t>(dst_width));
+        }
+    });
+}
+
+void convert_raw_to_fp16_chw(RawPixelFormat format, const uint8_t *p0, uint32_t s0, const uint8_t *p1, uint32_t s1,
+                             const uint8_t *p2, uint32_t s2, int src_width, int src_height, bool full_range,
+                             bool bt601, bool flip, int dst_width, int dst_height, uint16_t *dst)
+{
+    if (format == RawPixelFormat::Nv12) {
+        convert_nv12_to_fp16_chw(p0, s0, p1, s1, src_width, src_height, full_range, flip, dst_width, dst_height, dst,
+                                 bt601);
+        return;
+    }
+
+    const size_t plane = static_cast<size_t>(dst_width) * static_cast<size_t>(dst_height);
+    const float scale_x = static_cast<float>(src_width) / static_cast<float>(dst_width);
+    const float scale_y = static_cast<float>(src_height) / static_cast<float>(dst_height);
+    const int max_x = src_width - 1;
+    const int max_y = src_height - 1;
+
+    std::vector<int> sx_lut(static_cast<size_t>(dst_width));
+    for (int x = 0; x < dst_width; ++x)
+        sx_lut[static_cast<size_t>(x)] = std::min(static_cast<int>((static_cast<float>(x) + 0.5f) * scale_x), max_x);
+
+    const float y_scale = full_range ? (1.0f / 255.0f) : (1.0f / 219.0f);
+    const float y_bias = full_range ? 0.0f : (-16.0f / 219.0f);
+    const float uv_scale = full_range ? (1.0f / 255.0f) : (1.0f / 224.0f);
+    const float k_rv = bt601 ? 1.4020f : 1.5748f;
+    const float k_gu = bt601 ? 0.344136f : 0.1873f;
+    const float k_gv = bt601 ? 0.714136f : 0.4681f;
+    const float k_bu = bt601 ? 1.7720f : 1.8556f;
+    constexpr float inv255 = 1.0f / 255.0f;
+
+    parallel_for_chunks(static_cast<size_t>(dst_height), 16, [&](size_t y0, size_t y1) {
+        std::vector<float> row_r(static_cast<size_t>(dst_width));
+        std::vector<float> row_g(static_cast<size_t>(dst_width));
+        std::vector<float> row_b(static_cast<size_t>(dst_width));
+
+        for (size_t y = y0; y < y1; ++y) {
+            int sy = std::min(static_cast<int>((static_cast<float>(y) + 0.5f) * scale_y), max_y);
+            if (flip)
+                sy = max_y - sy;
+
+            if (format == RawPixelFormat::Bgrx || format == RawPixelFormat::Rgba) {
+                const uint8_t *row = p0 + static_cast<size_t>(sy) * s0;
+                const bool is_rgba = (format == RawPixelFormat::Rgba);
+                for (int x = 0; x < dst_width; ++x) {
+                    const uint8_t *px = row + static_cast<size_t>(sx_lut[static_cast<size_t>(x)]) * 4;
+                    row_r[static_cast<size_t>(x)] = static_cast<float>(is_rgba ? px[0] : px[2]) * inv255;
+                    row_g[static_cast<size_t>(x)] = static_cast<float>(px[1]) * inv255;
+                    row_b[static_cast<size_t>(x)] = static_cast<float>(is_rgba ? px[2] : px[0]) * inv255;
+                }
+            } else if (format == RawPixelFormat::I420 || format == RawPixelFormat::I422) {
+                const int uv_y = (format == RawPixelFormat::I420) ? (sy >> 1) : sy;
+                const uint8_t *y_row = p0 + static_cast<size_t>(sy) * s0;
+                const uint8_t *u_row = p1 + static_cast<size_t>(uv_y) * s1;
+                const uint8_t *v_row = p2 + static_cast<size_t>(uv_y) * s2;
+                for (int x = 0; x < dst_width; ++x) {
+                    const int sx = sx_lut[static_cast<size_t>(x)];
+                    const float yv = std::max(0.0f, static_cast<float>(y_row[sx]) * y_scale + y_bias);
+                    const float u = (static_cast<float>(u_row[sx >> 1]) - 128.0f) * uv_scale;
+                    const float v = (static_cast<float>(v_row[sx >> 1]) - 128.0f) * uv_scale;
+                    row_r[static_cast<size_t>(x)] = std::clamp(yv + k_rv * v, 0.0f, 1.0f);
+                    row_g[static_cast<size_t>(x)] = std::clamp(yv - k_gu * u - k_gv * v, 0.0f, 1.0f);
+                    row_b[static_cast<size_t>(x)] = std::clamp(yv + k_bu * u, 0.0f, 1.0f);
+                }
+            } else {
+                // Packed 4:2:2: YUY2, UYVY, YVYU
+                const uint8_t *row = p0 + static_cast<size_t>(sy) * s0;
+                for (int x = 0; x < dst_width; ++x) {
+                    const int sx = sx_lut[static_cast<size_t>(x)];
+                    const uint8_t *pair = row + static_cast<size_t>(sx >> 1) * 4;
+                    uint8_t yb, ub, vb;
+                    if (format == RawPixelFormat::Yuy2) {
+                        yb = pair[(sx & 1) == 0 ? 0 : 2];
+                        ub = pair[1];
+                        vb = pair[3];
+                    } else if (format == RawPixelFormat::Uyvy) {
+                        yb = pair[(sx & 1) == 0 ? 1 : 3];
+                        ub = pair[0];
+                        vb = pair[2];
+                    } else {
+                        yb = pair[(sx & 1) == 0 ? 0 : 2];
+                        vb = pair[1];
+                        ub = pair[3];
+                    }
+                    const float yv = std::max(0.0f, static_cast<float>(yb) * y_scale + y_bias);
+                    const float u = (static_cast<float>(ub) - 128.0f) * uv_scale;
+                    const float v = (static_cast<float>(vb) - 128.0f) * uv_scale;
+                    row_r[static_cast<size_t>(x)] = std::clamp(yv + k_rv * v, 0.0f, 1.0f);
+                    row_g[static_cast<size_t>(x)] = std::clamp(yv - k_gu * u - k_gv * v, 0.0f, 1.0f);
+                    row_b[static_cast<size_t>(x)] = std::clamp(yv + k_bu * u, 0.0f, 1.0f);
+                }
             }
 
             const size_t row_off = y * static_cast<size_t>(dst_width);

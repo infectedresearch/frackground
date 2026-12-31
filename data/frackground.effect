@@ -371,9 +371,10 @@ float4 PSUpdatePlate(VertOut v) : TARGET
     float3 cam = image.Sample(linear_clamp, v.uv).rgb;
     float4 prev = plate_has_prev > 0.5 ? bg_plate.Sample(linear_clamp, v.uv) : float4(0.0, 0.0, 0.0, 0.0);
 
-    float2 r1 = matte_texel * 5.33;
-    float2 r2 = matte_texel * 10.67;
-    float2 rd = matte_texel * 8.0;
+    float2 safe_texel = min(matte_texel, float2(1.0 / 960.0, 1.0 / 540.0));
+    float2 r1 = safe_texel * 5.33;
+    float2 r2 = safe_texel * 10.67;
+    float2 rd = safe_texel * 8.0;
 
     float max_fg = sample_matte_alpha(v.uv);
     max_fg = max(max_fg, sample_matte_alpha(v.uv + float2( r1.x,  0.0)));
@@ -544,9 +545,16 @@ float4 PSDraw(VertOut v) : TARGET
         // Fast 12-tap Native-1080p Closed-Form Hair & Fringe Physics Solver:
         // Runs ONLY on semi-transparent fringes and bright wall-chroma pixels trapped in hair!
         if (run_edge_solver) {
-            float2 r1 = matte_texel * 4.0;
-            float2 r2 = matte_texel * 12.0;
-            float2 r3 = matte_texel * 29.3;
+            // Clamp texel step so 480p webcams or 360p/288p fallback mattes never balloon across faces/ears!
+            float2 safe_texel = min(matte_texel, float2(1.0 / 960.0, 1.0 / 540.0));
+            float2 r1 = safe_texel * 4.0;
+            float2 r2 = safe_texel * 12.0;
+            float2 r3 = safe_texel * 29.3;
+
+            // Only bias interior toward dark pixels when the background wall is actually bright (white/beige);
+            // against dim/dark bedroom backgrounds, preserve bright monitor-lit face skin cleanly!
+            float bg_l_wall = rgb_luma(B);
+            float dark_bias = lerp(0.5, 6.0, smoothstep(0.32, 0.62, bg_l_wall) * b_conf);
 
             float3 acc_rgb = float3(0.0, 0.0, 0.0);
             float acc_w = 0.0;
@@ -557,20 +565,20 @@ float4 PSDraw(VertOut v) : TARGET
             float an, wa, wa2, ln, wn, nw, wnc;
             float3 cn;
 
-            uv_n = v.uv + float2( r1.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2(-r1.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2( 0.0,  r1.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2( 0.0, -r1.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( r1.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2(-r1.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( 0.0,  r1.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( 0.0, -r1.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
 
-            uv_n = v.uv + float2( r2.x,  r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2(-r2.x,  r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2( r2.x, -r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2(-r2.x, -r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( r2.x,  r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2(-r2.x,  r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( r2.x, -r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2(-r2.x, -r2.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
 
-            uv_n = v.uv + float2( r3.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2(-r3.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2( 0.0,  r3.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
-            uv_n = v.uv + float2( 0.0, -r3.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * 6.0); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( r3.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2(-r3.x,  0.0); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( 0.0,  r3.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
+            uv_n = v.uv + float2( 0.0, -r3.y); an = sample_matte_alpha(uv_n); min_a_edge = min(min_a_edge, an); cn = image.Sample(linear_clamp, uv_n).rgb; wa = saturate((an - 0.50) * 2.0); wa2 = wa * wa; ln = rgb_luma(cn); wn = (wa2 * wa2) / (0.10 + ln * ln * dark_bias); acc_rgb += cn * wn; acc_w += wn; nw = smoothstep(0.18, 0.45, length(cn - B)); wnc = wn * lerp(1.0, nw, b_conf); acc_rgb_clean += cn * wnc; acc_w_clean += wnc;
 
             float3 cam_rgb = color.rgb;
             float3 interior_base = acc_w > 0.0001 ? (acc_rgb / acc_w) : cam_rgb;

@@ -2,7 +2,7 @@ name: Build Cross-Platform Installers
 
 on:
   push:
-    branches: [main, "feat/cross-platform"]
+    branches: [main, "feat/**"]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -163,6 +163,7 @@ jobs:
           if (-not (Test-Path "$pluginData\frackground.effect")) { throw "frackground.effect missing" }
 
           Copy-Item build-win64\frackground-e2e.exe deps\obs-bin\bin\64bit\frackground-e2e.exe -Force
+          Copy-Item build-win64\frackground-webcam-qa.exe deps\obs-bin\bin\64bit\frackground-webcam-qa.exe -Force
           Push-Location deps\obs-bin\bin\64bit
           try {
             .\frackground-e2e.exe $pluginBin $pluginData libobs-d3d11
@@ -170,6 +171,9 @@ jobs:
           } finally {
             Pop-Location
           }
+          python -m pip install --quiet pillow numpy
+          python tools\run_webcam_qa.py --ci --work-dir deps\obs-bin\bin\64bit `
+            deps\obs-bin\bin\64bit\frackground-webcam-qa.exe $pluginBin $pluginData libobs-d3d11
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
@@ -271,7 +275,9 @@ jobs:
           codesign --verify --deep --strict "${installed}"
 
           cp build-macos/frackground-e2e deps/OBS.app/Contents/MacOS/frackground-e2e
+          cp build-macos/frackground-webcam-qa deps/OBS.app/Contents/MacOS/frackground-webcam-qa
           codesign --force --sign - deps/OBS.app/Contents/MacOS/frackground-e2e
+          codesign --force --sign - deps/OBS.app/Contents/MacOS/frackground-webcam-qa
           ls -la deps/OBS.app/Contents/Frameworks/ | grep -i obs || true
           if [[ -e "deps/OBS.app/Contents/Frameworks/libobs-opengl.framework/Versions/A/libobs-opengl" ]]; then
             GFX_MOD="../Frameworks/libobs-opengl.framework/Versions/A/libobs-opengl"
@@ -286,6 +292,12 @@ jobs:
               "${installed}/Contents/MacOS/frackground" \
               "${installed}/Contents/Resources" \
               "${GFX_MOD}")
+          python3 -m pip install --quiet --break-system-packages pillow numpy || python3 -m pip install --quiet pillow numpy
+          python3 tools/run_webcam_qa.py --ci --work-dir deps/OBS.app/Contents/MacOS \
+            deps/OBS.app/Contents/MacOS/frackground-webcam-qa \
+            "${installed}/Contents/MacOS/frackground" \
+            "${installed}/Contents/Resources" \
+            "${GFX_MOD}"
 
       - name: Upload macOS .pkg installer artifact
         uses: actions/upload-artifact@v4
